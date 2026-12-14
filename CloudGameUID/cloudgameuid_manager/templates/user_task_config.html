@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>个人云游戏每日任务配置</title>
+  <style>
+    :root {
+      --bg: #0e131c;
+      --card: #161e2e;
+      --card-2: #1c273b;
+      --border: #2a3954;
+      --text: #e8effa;
+      --muted: #93a6c4;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+      justify-content: center;
+      padding: 16px 12px 60px;
+    }
+    .wrap { width: 100%; max-width: 760px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    .header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .sub { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .badge {
+      display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; background: rgba(59,130,246,.15); color: #93c5fd;
+      border: 1px solid rgba(59,130,246,.35);
+    }
+    .badge.ok { background: rgba(34,197,94,.15); color: #86efac; border-color: rgba(34,197,94,.35); }
+    .badge.warn { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.35); }
+    .badge.err { background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.35); }
+    .banner {
+      padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.5;
+      background: var(--card-2); border: 1px solid var(--border); margin-top: 10px;
+    }
+    .banner.ok { border-color: rgba(34,197,94,.45); background: rgba(34,197,94,.12); color: #bbf7d0; }
+    .banner.warn { border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); color: #fde68a; }
+    .banner.err { border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); color: #fecaca; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    label.field-label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    select, input[type="text"], input[type="number"], textarea {
+      width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
+      background: #0d131d; color: var(--text); font-size: 14px; outline: none;
+    }
+    select:focus, input:focus, textarea:focus { border-color: var(--primary); }
+    textarea { min-height: 76px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 12px; border-radius: 10px; background: var(--card-2); border: 1px solid var(--border);
+    }
+    input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); cursor: pointer; }
+    button {
+      padding: 9px 14px; border-radius: 9px; border: 1px solid transparent;
+      background: var(--primary); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--primary-hover); }
+    button.secondary { background: var(--card-2); border-color: var(--border); color: var(--text); }
+    button.secondary:hover:not(:disabled) { border-color: var(--primary); }
+    button.danger { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.45); color: #fca5a5; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .task-list { display: flex; flex-direction: column; gap: 8px; }
+    .task-item {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--card-2);
+      overflow: hidden;
+    }
+    .task-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px;
+    }
+    .task-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .task-title { font-size: 14px; font-weight: 600; }
+    .task-id { font-size: 11px; color: var(--muted); }
+    .task-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .task-actions button { padding: 4px 8px; font-size: 12px; }
+    .task-body {
+      padding: 12px; border-top: 1px solid var(--border); background: #111827;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .opt-row {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+      border-radius: 8px; background: rgba(255,255,255,.02); border: 1px solid rgba(42,57,84,.6);
+    }
+    .opt-row.inline { flex-direction: row; align-items: center; justify-content: space-between; }
+    .opt-meta { font-size: 12px; color: var(--muted); }
+    .multi-checks { display: flex; flex-wrap: wrap; gap: 8px; }
+    .multi-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
+      border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); font-size: 12px;
+    }
+    .sticky-bar {
+      position: sticky; bottom: 10px; display: flex; gap: 10px; flex-wrap: wrap;
+      background: rgba(22,30,46,.95); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+    }
+    .sticky-bar button { flex: 1 1 150px; padding: 11px 14px; font-size: 14px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="header">
+        <div>
+          <h1>⚙️ 个人每日任务配置</h1>
+          <div class="sub">专属 QQ：<b>__MASKED_QQ__</b> · 仅影响你本人账号的执行任务与参数，不影响其他用户</div>
+        </div>
+        <span id="countdownBadge" class="badge">加载中...</span>
+      </div>
+      <div id="statusBanner" class="banner">正在加载你的绑定账号与游戏任务列表...</div>
+    </div>
+
+    <div id="claimConflictCard" class="card hidden">
+      <div class="banner err">
+        🚫 本群聊任务配置链接已被首个访问的浏览器锁定，禁止多端同时打开。如非本人操作，请返回 QQ 重新发送配置指令（旧链接将自动作废）。
+      </div>
+    </div>
+
+    <div id="qqGateCard" class="card hidden">
+      <h1 style="font-size:16px;">🛡️ 群聊安全身份确认</h1>
+      <div class="sub" style="margin-bottom:10px;">本链接来自群聊，为防止他人误点修改你的任务配置，请输入本人<b>完整 QQ 号</b>（__MASKED_QQ__）解锁：</div>
+      <div class="grid-2" style="grid-template-columns:1fr auto;">
+        <input id="qqInput" type="text" inputmode="numeric" placeholder="请输入您的完整 QQ 号" autocomplete="off" />
+        <button id="qqVerifyBtn" type="button">确认身份</button>
+      </div>
+    </div>
+
+    <div id="emptyCard" class="card hidden">
+      <div class="banner warn">你尚未绑定任何云游戏账号，请先在 QQ 中发送登录指令完成账号绑定。</div>
+    </div>
+
+    <div id="editorWrap" class="hidden">
+      <div class="card">
+        <h2>选择游戏与账号</h2>
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="gameSelect">游戏</label>
+            <select id="gameSelect"></select>
+          </div>
+          <div>
+            <label class="field-label" for="accountSelect">绑定账号</label>
+            <select id="accountSelect"></select>
+          </div>
+        </div>
+        <div class="switch-row" style="margin-top:12px;">
+          <div>
+            <div style="font-size:14px;font-weight:600;">⏰ 开启自动每日执行</div>
+            <div id="scheduleHint" class="sub">每天按管理员设定的调度时间自动排队执行</div>
+          </div>
+          <input id="autoDailyToggle" type="checkbox" />
+        </div>
+
+        <!-- Game-specific extra selectors (M7A workflow / BGI one_dragon & plan) -->
+        <div id="extraOptionsBox" class="grid-2 hidden" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>📋 每日任务与详细选项</span>
+          <button id="refreshSchemaBtn" class="secondary" type="button">刷新任务列表</button>
+        </h2>
+        <div class="sub" style="margin-bottom:10px;">
+          勾选需要执行的每日任务，可用 ↑ / ↓ 调整执行顺序；点击「配置项」展开修改该任务的个人专属参数。
+        </div>
+        <div id="taskList" class="task-list"></div>
+      </div>
+
+      <div class="sticky-bar">
+        <button id="saveBtn" type="button">💾 保存个人配置</button>
+        <button id="resetAllBtn" class="danger" type="button">↩️ 恢复当前账号默认</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const BOOT = __BOOTSTRAP_JSON__;
+    const API = BOOT.api_base;
+    const $ = (id) => document.getElementById(id);
+
+    let stateData = null;
+    let currentGameId = '';
+    let currentAccountTag = '';
+    let currentSchema = null;
+    let draftTasks = [];
+    let draftTaskConfigs = {};
+    let draftExtra = {};
+    let expandedTasks = new Set();
+
+    function setBanner(msg, type = '') {
+      const el = $('statusBanner');
+      el.className = 'banner' + (type ? ' ' + type : '');
+      el.textContent = msg;
+    }
+
+    function updateCountdown() {
+      const badge = $('countdownBadge');
+      const remain = Math.max(0, Math.floor((BOOT.expires_at_ms - Date.now()) / 1000));
+      if (remain <= 0) {
+        badge.className = 'badge err';
+        badge.textContent = '已过期';
+        $('editorWrap').classList.add('hidden');
+        setBanner('配置链接已过期，请返回 QQ 重新获取。', 'err');
+        return;
+      }
+      const m = Math.floor(remain / 60);
+      const s = String(remain % 60).padStart(2, '0');
+      badge.className = remain < 90 ? 'badge warn' : 'badge';
+      badge.textContent = `剩余 ${m}:${s}`;
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const res = await fetch(API + path, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (data.expired) {
+        $('editorWrap').classList.add('hidden');
+        $('qqGateCard').classList.add('hidden');
+        setBanner(data.message || '链接已失效，请返回 QQ 重新获取。', 'err');
+      } else if (data.claim_conflict) {
+        $('editorWrap').classList.add('hidden');
+        $('qqGateCard').classList.add('hidden');
+        $('claimConflictCard').classList.remove('hidden');
+      } else if (data.need_qq_verify) {
+        $('editorWrap').classList.add('hidden');
+        $('qqGateCard').classList.remove('hidden');
+      }
+      return { status: res.status, data };
+    }
+
+    function getCurrentGame() {
+      return (stateData && stateData.games || []).find((g) => g.game_id === currentGameId) || null;
+    }
+
+    function getCurrentAccount() {
+      const g = getCurrentGame();
+      if (!g) return null;
+      return (g.accounts || []).find((a) => a.account_tag === currentAccountTag) || g.accounts[0] || null;
+    }
+
+    async function loadState() {
+      const { status, data } = await apiFetch('/state');
+      if (status !== 200 || !data.ok) {
+        setBanner(data.message || '加载失败', 'err');
+        return;
+      }
+      stateData = data;
+      if (!data.games || data.games.length === 0) {
+        $('emptyCard').classList.remove('hidden');
+        $('editorWrap').classList.add('hidden');
+        setBanner('未检测到绑定账号', 'warn');
+        return;
+      }
+      $('emptyCard').classList.add('hidden');
+      $('editorWrap').classList.remove('hidden');
+
+      const gameSel = $('gameSelect');
+      gameSel.innerHTML = '';
+      data.games.forEach((g) => {
+        const opt = document.createElement('option');
+        opt.value = g.game_id;
+        opt.textContent = `${g.display_name} (${g.game_id})`;
+        gameSel.appendChild(opt);
+      });
+      currentGameId = data.selected_game_id || data.games[0].game_id;
+      gameSel.value = currentGameId;
+      await onGameChanged(false);
+    }
+
+    async function onGameChanged(forceRefresh) {
+      const g = getCurrentGame();
+      if (!g) return;
+      const accSel = $('accountSelect');
+      accSel.innerHTML = '';
+      (g.accounts || []).forEach((a) => {
+        const opt = document.createElement('option');
+        opt.value = a.account_tag;
+        const validTag = a.session_valid ? '有效' : '需重登';
+        opt.textContent = `${a.alias} (${validTag})`;
+        accSel.appendChild(opt);
+      });
+      const activeAcc = (g.accounts || []).find((a) => a.alias === g.active_alias) || g.accounts[0];
+      currentAccountTag = activeAcc ? activeAcc.account_tag : '';
+      accSel.value = currentAccountTag;
+      $('scheduleHint').textContent = g.auto_daily_enabled
+        ? `当前游戏每日定时：每天 ${g.auto_daily_time}（单任务超时 ${g.task_timeout_minutes} 分钟）`
+        : `管理员暂未启用该游戏的每日定时调度（手动运行仍生效）`;
+      syncDraftFromAccount();
+      await loadSchema(forceRefresh);
+    }
+
+    function syncDraftFromAccount() {
+      const g = getCurrentGame();
+      const acc = getCurrentAccount();
+      if (!g || !acc) return;
+      $('autoDailyToggle').checked = Boolean(acc.auto_daily);
+      draftTasks = Array.isArray(acc.tasks) && acc.tasks.length ? [...acc.tasks] : [...(g.default_tasks || [])];
+      draftTaskConfigs = JSON.parse(JSON.stringify(acc.task_configs || {}));
+      draftExtra = JSON.parse(JSON.stringify(acc.extra_options || {}));
+    }
+
+    async function loadSchema(refresh) {
+      setBanner(refresh ? '正在向 CloudGameManager 刷新最新任务与配置项...' : '正在加载游戏任务列表...');
+      const { status, data } = await apiFetch(`/game/${encodeURIComponent(currentGameId)}/schema?refresh=${refresh ? '1' : '0'}`);
+      if (status !== 200 || !data.ok) {
+        currentSchema = null;
+        setBanner(data.message || '加载任务列表失败', 'err');
+        renderExtraOptions();
+        renderTaskList();
+        return;
+      }
+      currentSchema = data.schema;
+      if (data.warning) {
+        setBanner(data.warning, 'warn');
+      } else {
+        setBanner(`已加载 ${currentSchema.tasks.length} 个可用任务，修改后请点击底部「保存个人配置」。`, 'ok');
+      }
+      renderExtraOptions();
+      renderTaskList();
+    }
+
+    function renderExtraOptions() {
+      const box = $('extraOptionsBox');
+      box.innerHTML = '';
+      if (!currentSchema) { box.classList.add('hidden'); return; }
+      let hasAny = false;
+
+      if (Array.isArray(currentSchema.workflows) && currentSchema.workflows.length > 0) {
+        hasAny = true;
+        const wrap = document.createElement('div');
+        const lbl = document.createElement('label');
+        lbl.className = 'field-label';
+        lbl.textContent = 'M7A 工作流（可选，优先于任务列表）';
+        const sel = document.createElement('select');
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '（不使用工作流，按勾任务执行）';
+        sel.appendChild(emptyOpt);
+        currentSchema.workflows.forEach((w) => {
+          const name = typeof w === 'string' ? w : (w.name || w.id || '');
+          if (!name) return;
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          sel.appendChild(opt);
+        });
+        sel.value = draftExtra.workflow_name || '';
+        sel.onchange = () => {
+          if (sel.value) draftExtra.workflow_name = sel.value;
+          else delete draftExtra.workflow_name;
+        };
+        wrap.appendChild(lbl);
+        wrap.appendChild(sel);
+        box.appendChild(wrap);
+      }
+
+      if (Array.isArray(currentSchema.one_dragon_configs) && currentSchema.one_dragon_configs.length > 0) {
+        hasAny = true;
+        const wrap = document.createElement('div');
+        const lbl = document.createElement('label');
+        lbl.className = 'field-label';
+        lbl.textContent = 'BetterGI 一条龙配置方案';
+        const sel = document.createElement('select');
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '（使用默认方案）';
+        sel.appendChild(emptyOpt);
+        currentSchema.one_dragon_configs.forEach((name) => {
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          sel.appendChild(opt);
+        });
+        sel.value = draftExtra.one_dragon_config || '';
+        sel.onchange = () => {
+          if (sel.value) draftExtra.one_dragon_config = sel.value;
+          else delete draftExtra.one_dragon_config;
+        };
+        wrap.appendChild(lbl);
+        wrap.appendChild(sel);
+        box.appendChild(wrap);
+      }
+
+      if (Array.isArray(currentSchema.plans) && currentSchema.plans.length > 0) {
+        hasAny = true;
+        const wrap = document.createElement('div');
+        const lbl = document.createElement('label');
+        lbl.className = 'field-label';
+        lbl.textContent = 'BetterGI Pulonia 任务计划（可选）';
+        const sel = document.createElement('select');
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '（不使用计划，按勾选任务执行）';
+        sel.appendChild(emptyOpt);
+        currentSchema.plans.forEach((p) => {
+          const pid = p.id || p.plan_id || '';
+          const pname = p.name || pid;
+          if (!pid) return;
+          const opt = document.createElement('option');
+          opt.value = pid;
+          opt.textContent = pname;
+          sel.appendChild(opt);
+        });
+        sel.value = draftExtra.plan_id || '';
+        sel.onchange = () => {
+          if (sel.value) draftExtra.plan_id = sel.value;
+          else delete draftExtra.plan_id;
+        };
+        wrap.appendChild(lbl);
+        wrap.appendChild(sel);
+        box.appendChild(wrap);
+      }
+
+      box.classList.toggle('hidden', !hasAny);
+    }
+
+    function orderedTasks() {
+      const schemaTasks = (currentSchema && currentSchema.tasks) || [];
+      const byId = new Map(schemaTasks.map((t) => [t.id, t]));
+      const result = [];
+      draftTasks.forEach((tid) => {
+        result.push(byId.get(tid) || { id: tid, name: tid, description: '' });
+      });
+      schemaTasks.forEach((t) => {
+        if (!draftTasks.includes(t.id)) result.push(t);
+      });
+      return result;
+    }
+
+    function getFieldValue(taskId, field) {
+      const overrides = draftTaskConfigs[taskId];
+      if (overrides && Object.prototype.hasOwnProperty.call(overrides, field.key)) {
+        return overrides[field.key];
+      }
+      return field.value !== undefined ? field.value : field.default;
+    }
+
+    function setFieldValue(taskId, key, val) {
+      if (!draftTaskConfigs[taskId]) draftTaskConfigs[taskId] = {};
+      draftTaskConfigs[taskId][key] = val;
+    }
+
+    function renderFieldControl(taskId, field) {
+      const row = document.createElement('div');
+      const kind = String(field.kind || 'text');
+      const locked = Boolean(field.locked);
+      const currentVal = getFieldValue(taskId, field);
+
+      if (kind === 'boolean') {
+        row.className = 'opt-row inline';
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        title.style.fontSize = '13px';
+        title.textContent = (locked ? '🔒 ' : '') + (field.label || field.key);
+        left.appendChild(title);
+        if (field.description || locked) {
+          const meta = document.createElement('div');
+          meta.className = 'opt-meta';
+          meta.textContent = locked ? '安全策略已锁定开启，不可修改' : String(field.description);
+          left.appendChild(meta);
+        }
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = Boolean(currentVal);
+        cb.disabled = locked;
+        cb.onchange = () => setFieldValue(taskId, field.key, cb.checked);
+        row.appendChild(left);
+        row.appendChild(cb);
+        return row;
+      }
+
+      row.className = 'opt-row';
+      const lbl = document.createElement('label');
+      lbl.className = 'field-label';
+      lbl.style.marginBottom = '0';
+      lbl.textContent = (locked ? '🔒 ' : '') + (field.label || field.key);
+      row.appendChild(lbl);
+      if (field.description) {
+        const meta = document.createElement('div');
+        meta.className = 'opt-meta';
+        meta.textContent = String(field.description);
+        row.appendChild(meta);
+      }
+
+      const opts = Array.isArray(field.options) ? field.options : [];
+      if (kind === 'select' && opts.length > 0) {
+        const sel = document.createElement('select');
+        sel.disabled = locked;
+        opts.forEach((o) => {
+          const opt = document.createElement('option');
+          const v = typeof o === 'object' ? o.value : o;
+          const l = typeof o === 'object' ? (o.label || o.value) : o;
+          opt.value = JSON.stringify(v);
+          opt.textContent = String(l);
+          sel.appendChild(opt);
+        });
+        sel.value = JSON.stringify(currentVal);
+        sel.onchange = () => {
+          try { setFieldValue(taskId, field.key, JSON.parse(sel.value)); } catch (_) {}
+        };
+        row.appendChild(sel);
+        return row;
+      }
+
+      if (kind === 'multi_selection' && opts.length > 0) {
+        const box = document.createElement('div');
+        box.className = 'multi-checks';
+        const selected = Array.isArray(currentVal) ? [...currentVal] : [];
+        opts.forEach((o) => {
+          const v = typeof o === 'object' ? o.value : o;
+          const l = typeof o === 'object' ? (o.label || o.value) : o;
+          const chip = document.createElement('label');
+          chip.className = 'multi-chip';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = selected.includes(v);
+          cb.disabled = locked;
+          cb.onchange = () => {
+            const cur = Array.isArray(getFieldValue(taskId, field)) ? [...getFieldValue(taskId, field)] : [];
+            const idx = cur.indexOf(v);
+            if (cb.checked && idx === -1) cur.push(v);
+            if (!cb.checked && idx !== -1) cur.splice(idx, 1);
+            setFieldValue(taskId, field.key, cur);
+          };
+          chip.appendChild(cb);
+          chip.appendChild(document.createTextNode(String(l)));
+          box.appendChild(chip);
+        });
+        row.appendChild(box);
+        return row;
+      }
+
+      if (kind === 'integer' || kind === 'number') {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.step = kind === 'integer' ? '1' : 'any';
+        if (field.minimum !== undefined && field.minimum !== null) inp.min = String(field.minimum);
+        if (field.maximum !== undefined && field.maximum !== null) inp.max = String(field.maximum);
+        inp.value = currentVal !== undefined && currentVal !== null ? String(currentVal) : '';
+        inp.disabled = locked;
+        inp.onchange = () => {
+          const parsed = kind === 'integer' ? parseInt(inp.value, 10) : parseFloat(inp.value);
+          if (!Number.isNaN(parsed)) setFieldValue(taskId, field.key, parsed);
+        };
+        row.appendChild(inp);
+        return row;
+      }
+
+      if (kind === 'list') {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.placeholder = '多项请用英文逗号分隔';
+        inp.value = Array.isArray(currentVal) ? currentVal.join(', ') : '';
+        inp.disabled = locked;
+        inp.onchange = () => {
+          const arr = inp.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          setFieldValue(taskId, field.key, arr);
+        };
+        row.appendChild(inp);
+        return row;
+      }
+
+      if (kind === 'json') {
+        const ta = document.createElement('textarea');
+        ta.value = JSON.stringify(currentVal ?? {}, null, 2);
+        ta.disabled = locked;
+        ta.onchange = () => {
+          try { setFieldValue(taskId, field.key, JSON.parse(ta.value)); } catch (_) {}
+        };
+        row.appendChild(ta);
+        return row;
+      }
+
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.value = currentVal !== undefined && currentVal !== null ? String(currentVal) : '';
+      inp.disabled = locked;
+      inp.onchange = () => setFieldValue(taskId, field.key, inp.value);
+      row.appendChild(inp);
+      return row;
+    }
+
+    function renderTaskList() {
+      const container = $('taskList');
+      container.innerHTML = '';
+      const tasks = orderedTasks();
+      if (!tasks.length) {
+        const empty = document.createElement('div');
+        empty.className = 'sub';
+        empty.textContent = '暂无可用任务项，请确认 CloudGameManager 中对应游戏已安装并点击「刷新任务列表」。';
+        container.appendChild(empty);
+        return;
+      }
+
+      const cfgMap = (currentSchema && currentSchema.task_configs) || {};
+      tasks.forEach((task) => {
+        const isChecked = draftTasks.includes(task.id);
+        const orderIdx = draftTasks.indexOf(task.id);
+        const taskCfg = cfgMap[task.id];
+        const fields = (taskCfg && Array.isArray(taskCfg.fields)) ? taskCfg.fields : [];
+
+        const item = document.createElement('div');
+        item.className = 'task-item';
+
+        const head = document.createElement('div');
+        head.className = 'task-head';
+
+        const left = document.createElement('div');
+        left.className = 'task-left';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = isChecked;
+        cb.onchange = () => {
+          if (cb.checked) {
+            if (!draftTasks.includes(task.id)) draftTasks.push(task.id);
+          } else {
+            draftTasks = draftTasks.filter((t) => t !== task.id);
+          }
+          renderTaskList();
+        };
+        const titleBox = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'task-title';
+        title.textContent = task.name || task.id;
+        const sub = document.createElement('div');
+        sub.className = 'task-id';
+        sub.textContent = task.id + (task.description ? ` · ${task.description}` : '');
+        titleBox.appendChild(title);
+        titleBox.appendChild(sub);
+        left.appendChild(cb);
+        left.appendChild(titleBox);
+
+        const actions = document.createElement('div');
+        actions.className = 'task-actions';
+        if (isChecked && draftTasks.length > 1) {
+          const upBtn = document.createElement('button');
+          upBtn.type = 'button'; upBtn.className = 'secondary'; upBtn.textContent = '↑';
+          upBtn.disabled = orderIdx <= 0;
+          upBtn.onclick = () => {
+            if (orderIdx > 0) {
+              [draftTasks[orderIdx - 1], draftTasks[orderIdx]] = [draftTasks[orderIdx], draftTasks[orderIdx - 1]];
+              renderTaskList();
+            }
+          };
+          const dnBtn = document.createElement('button');
+          dnBtn.type = 'button'; dnBtn.className = 'secondary'; dnBtn.textContent = '↓';
+          dnBtn.disabled = orderIdx >= draftTasks.length - 1;
+          dnBtn.onclick = () => {
+            if (orderIdx < draftTasks.length - 1) {
+              [draftTasks[orderIdx + 1], draftTasks[orderIdx]] = [draftTasks[orderIdx], draftTasks[orderIdx + 1]];
+              renderTaskList();
+            }
+          };
+          actions.appendChild(upBtn);
+          actions.appendChild(dnBtn);
+        }
+
+        if (fields.length > 0) {
+          const cfgBtn = document.createElement('button');
+          cfgBtn.type = 'button';
+          cfgBtn.className = 'secondary';
+          const isOpen = expandedTasks.has(task.id);
+          cfgBtn.textContent = isOpen ? '收起配置' : `配置项 (${fields.length})`;
+          cfgBtn.onclick = () => {
+            if (expandedTasks.has(task.id)) expandedTasks.delete(task.id);
+            else expandedTasks.add(task.id);
+            renderTaskList();
+          };
+          actions.appendChild(cfgBtn);
+        }
+
+        head.appendChild(left);
+        head.appendChild(actions);
+        item.appendChild(head);
+
+        if (fields.length > 0 && expandedTasks.has(task.id)) {
+          const body = document.createElement('div');
+          body.className = 'task-body';
+          fields.forEach((f) => body.appendChild(renderFieldControl(task.id, f)));
+          const resetTaskBtn = document.createElement('button');
+          resetTaskBtn.type = 'button';
+          resetTaskBtn.className = 'secondary';
+          resetTaskBtn.style.alignSelf = 'flex-start';
+          resetTaskBtn.textContent = '恢复该任务默认项';
+          resetTaskBtn.onclick = async () => {
+            delete draftTaskConfigs[task.id];
+            const r = await apiFetch('/account/reset', {
+              method: 'POST',
+              body: JSON.stringify({ game_id: currentGameId, account_tag: currentAccountTag, task_id: task.id }),
+            });
+            if (r.status === 200 && r.data.ok) {
+              setBanner(r.data.message, 'ok');
+              await loadState();
+            } else {
+              setBanner(r.data.message || '重置失败', 'err');
+            }
+          };
+          body.appendChild(resetTaskBtn);
+          item.appendChild(body);
+        }
+
+        container.appendChild(item);
+      });
+    }
+
+    $('gameSelect').onchange = async () => {
+      currentGameId = $('gameSelect').value;
+      expandedTasks.clear();
+      await onGameChanged(false);
+    };
+
+    $('accountSelect').onchange = () => {
+      currentAccountTag = $('accountSelect').value;
+      syncDraftFromAccount();
+      renderExtraOptions();
+      renderTaskList();
+    };
+
+    $('refreshSchemaBtn').onclick = () => loadSchema(true);
+
+    $('saveBtn').onclick = async () => {
+      if (!draftTasks.length && !draftExtra.workflow_name && !draftExtra.plan_id) {
+        setBanner('请至少勾选一个每日任务（或选择一个工作流/计划）', 'warn');
+        return;
+      }
+      $('saveBtn').disabled = true;
+      setBanner('正在保存个人每日任务配置...');
+      const { status, data } = await apiFetch('/account', {
+        method: 'PUT',
+        body: JSON.stringify({
+          game_id: currentGameId,
+          account_tag: currentAccountTag,
+          auto_daily: $('autoDailyToggle').checked,
+          tasks: draftTasks,
+          task_configs: draftTaskConfigs,
+          extra_options: draftExtra,
+        }),
+      });
+      $('saveBtn').disabled = false;
+      if (status === 200 && data.ok) {
+        setBanner(data.message || '配置已保存！', 'ok');
+        const g = getCurrentGame();
+        if (g && data.account) {
+          const idx = g.accounts.findIndex((a) => a.account_tag === data.account.account_tag);
+          if (idx !== -1) g.accounts[idx] = data.account;
+        }
+      } else {
+        setBanner(data.message || '保存失败', 'err');
+      }
+    };
+
+    $('resetAllBtn').onclick = async () => {
+      if (!confirm('确认将当前账号的任务列表与详细参数全部恢复为默认吗？')) return;
+      const { status, data } = await apiFetch('/account/reset', {
+        method: 'POST',
+        body: JSON.stringify({ game_id: currentGameId, account_tag: currentAccountTag }),
+      });
+      if (status === 200 && data.ok) {
+        setBanner(data.message || '已恢复默认', 'ok');
+        await loadState();
+      } else {
+        setBanner(data.message || '恢复默认失败', 'err');
+      }
+    };
+
+    $('qqVerifyBtn').onclick = async () => {
+      const qq = $('qqInput').value.trim();
+      if (!qq) { setBanner('请输入您的完整 QQ 号', 'warn'); return; }
+      const { status, data } = await apiFetch('/verify-qq', {
+        method: 'POST',
+        body: JSON.stringify({ qq }),
+      });
+      if (status === 200 && data.ok) {
+        $('qqGateCard').classList.add('hidden');
+        setBanner(data.message || '身份确认通过，正在加载配置...', 'ok');
+        await loadState();
+      } else {
+        setBanner(data.message || 'QQ 号校验失败', 'err');
+      }
+    };
+
+    setInterval(updateCountdown, 1000);
+    updateCountdown();
+    if (BOOT.claim_conflict) {
+      $('claimConflictCard').classList.remove('hidden');
+      setBanner('链接已被其他浏览器会话锁定。', 'err');
+    } else if (BOOT.source_is_group && !BOOT.qq_verified) {
+      $('qqGateCard').classList.remove('hidden');
+      setBanner('请先输入本人 QQ 号确认身份。', 'warn');
+    } else {
+      loadState();
+    }
+  </script>
+</body>
+</html>

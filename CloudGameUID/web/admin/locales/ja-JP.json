@@ -1,0 +1,71 @@
+{
+  "title": "クラウドゲーム管理",
+  "subtitle": "CloudGameManager からのゲーム導入および日次実行時刻・タイムアウト設定",
+  "btn": {
+    "refresh": "更新"
+  },
+  "conn": {
+    "title": "CloudGameManager 接続設定",
+    "serverUrl": "CloudGameManager URL",
+    "accessToken": "アクセストークン (Bearer Token)",
+    "publicUrl": "公開 HTTPS リバースプロキシ URL",
+    "save": "接続設定を保存",
+    "test": "接続テスト",
+    "migrate": "旧版 OK-WW バインド移行",
+    "tokenSetPlaceholder": "設定済み（空欄で現状維持）",
+    "tokenEmptyPlaceholder": "CloudGameManager CGM_ACCESS_TOKEN を入力",
+    "disconnected": "未接続",
+    "unconfigured": "未設定",
+    "saved": "接続設定を保存しました",
+    "testOk": "接続成功",
+    "testFail": "接続失敗",
+    "migrated": "移行完了：新規 {imported} 件、スキップ {skipped} 件"
+  },
+  "store": {
+    "title": "クラウドゲームストア・導入管理",
+    "desc": "CloudGameManager のカタログからゲームを選択して導入・更新・起動/停止できます。",
+    "selectLabel": "ゲームを選択（カタログ）",
+    "branchLabel": "Git ブランチ（任意）",
+    "install": "導入",
+    "update": "更新",
+    "start": "起動",
+    "stop": "停止",
+    "restart": "再起動",
+    "uninstall": "削除",
+    "empty": "利用可能なゲームがありません",
+    "needConnect": "先に CloudGameManager へ接続してください",
+    "confirmUninstall": "{game} をアンインストールしますか？（ユーザーデータは保持されます）"
+  },
+  "sched": {
+    "title": "ゲーム別日次実行時刻・タイムアウト設定",
+    "hotTip": "保存後すぐにスケジュールへ即時反映されます",
+    "selectGame": "設定するゲームを切替",
+    "enabledLabel": "日次自動実行スイッチ",
+    "enabledText": "このゲームの毎日自動キュー実行を有効化",
+    "dailyTime": "日次実行時刻 (HH:MM)",
+    "timeout": "タスクタイムアウト（分、1~180）",
+    "trigger": "ショートカットコマンド（再読込後に反映）",
+    "defaultTasks": "デフォルト日次タスク（カンマ区切り）",
+    "save": "ゲーム設定を保存",
+    "saved": "{game} の日次時刻・タイムアウトを保存しました",
+    "disabledShort": "無効"
+  },
+  "status": {
+    "unknown": "不明",
+    "notInstalled": "未導入",
+    "running": "稼働中",
+    "stopped": "導入済・停止"
+  },
+  "job": {
+    "succeeded": "完了",
+    "failed": "失敗"
+  },
+  "table": {
+    "game": "ゲーム",
+    "status": "バックエンド状態",
+    "dailyTime": "日次時刻",
+    "timeout": "タイムアウト(分)",
+    "trigger": "トリガー",
+    "accounts": "連携数 / 自動日次"
+  }
+}

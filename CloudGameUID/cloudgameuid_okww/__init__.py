@@ -37,6 +37,7 @@ from ..cloudgameuid_config.cg_config import (
     get_okww_server_url,
     get_okww_task_timeout_seconds,
     get_okww_trigger,
+    is_legacy_okww_active,
 )
 from ..cloudgameuid_core.coordinator import GLOBAL_COORDINATOR
 from ..cloudgameuid_core.registry import GLOBAL_GAME_REGISTRY, CloudGameAdapterInfo
@@ -713,6 +714,7 @@ def _format_help(cmd: str) -> str:
     hour, minute = get_okww_auto_daily_time()
     return "\n".join(
         [
+            "⚠️ [已废弃] 旧版直连 OK-WW 适配器已进入废弃状态，建议迁移至 CloudGameManager 统一后端（在管理控制台可一键迁移绑定）。",
             f"🌊 OK-WW 云·鸣潮助手指令（前缀：{cmd}，可在后台配置修改，与其它云游戏共享排队）",
             f"• [仅私聊] {cmd}登录[别名] / {cmd}绑定[别名]：新增账号或校验登录态，发送一次性安全网页登录链接",
             f"• [仅私聊] {cmd}重新登录[别名] / {cmd}网页登录[别名]：强制使用全新会话打开网页重新登录（换手机号/重登用）",
@@ -830,6 +832,8 @@ async def run_scheduled_auto_daily() -> list[str]:
     misfire_grace_time=300,
 )
 async def cloudgameuid_okww_auto_daily_job() -> None:
+    if not is_legacy_okww_active():
+        return
     if _AUTO_DAILY_LOCK.locked():
         logger.warning("[OK-WW] 上一次定时自动每日入队尚未完成，跳过本次重入")
         return
@@ -1529,6 +1533,8 @@ _OKWW_ADMIN_PATTERN = build_command_regex(
 
 @sv_okww.on_regex(_OKWW_USER_PATTERN, block=False)
 async def okww_dispatch(bot: Bot, ev: Event) -> None:
+    if not is_legacy_okww_active():
+        return
     matched, action, rest = parse_okww_command(_extract_raw_text(ev), get_okww_trigger())
     if not matched or action not in _USER_ACTIONS:
         return
@@ -1537,6 +1543,8 @@ async def okww_dispatch(bot: Bot, ev: Event) -> None:
 
 @sv_okww_login.on_regex(_OKWW_LOGIN_PATTERN, block=False)
 async def okww_login_dispatch(bot: Bot, ev: Event) -> None:
+    if not is_legacy_okww_active():
+        return
     matched, action, rest = parse_okww_command(_extract_raw_text(ev), get_okww_trigger())
     if not matched or action not in _LOGIN_ACTIONS:
         return
@@ -1545,6 +1553,8 @@ async def okww_login_dispatch(bot: Bot, ev: Event) -> None:
 
 @sv_okww_login_group_hint.on_regex(_OKWW_LOGIN_PATTERN, block=False)
 async def okww_login_group_hint(bot: Bot, ev: Event) -> None:
+    if not is_legacy_okww_active():
+        return
     matched, action, _ = parse_okww_command(_extract_raw_text(ev), get_okww_trigger())
     if not matched or action not in _LOGIN_ACTIONS:
         return
@@ -1556,7 +1566,16 @@ async def okww_login_group_hint(bot: Bot, ev: Event) -> None:
 
 @sv_okww_admin.on_regex(_OKWW_ADMIN_PATTERN, block=False)
 async def okww_admin_dispatch(bot: Bot, ev: Event) -> None:
+    if not is_legacy_okww_active():
+        return
     matched, action, rest = parse_okww_command(_extract_raw_text(ev), get_okww_trigger())
     if not matched or action not in _ADMIN_ACTIONS:
         return
     await handle_okww_command(bot, ev, action, rest)
+
+
+if is_legacy_okww_active():
+    logger.warning(
+        "[CloudGameUID] 旧版直连 OK-WW 适配器处于废弃状态（已检测到 OKWWServerUrl 或启用兼容开关），"
+        "请尽快迁移至 CloudGameManager 统一后端。"
+    )

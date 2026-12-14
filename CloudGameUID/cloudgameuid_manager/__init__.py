@@ -1,0 +1,890 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from typing import Any
+
+from gsuid_core.aps import scheduler
+from gsuid_core.bot import Bot
+from gsuid_core.logger import logger
+from gsuid_core.models import Event
+from gsuid_core.subscribe import Subscribe, gs_subscribe
+from gsuid_core.sv import SV
+
+from .admin_api import CGMAdminController, register_cgm_admin_page_and_api
+from .bindings import CGMBindingStore, CGMBoundAccount
+from .client import CGMClientError, CloudGameManagerClient, close_cgm_http_clients
+from .schedules import (
+    SUPPORTED_GAME_IDS,
+    CGMGameScheduleStore,
+    CGMSchemaCacheStore,
+)
+from .session import CGMSessionManager
+from .user_web import (
+    CGM_CONFIG_STORE,
+    CGM_LOGIN_STORE,
+    CGM_USER_ROUTE_PREFIX,
+    UnifiedLoginWebController,
+    UserTaskConfigWebController,
+    build_config_link_message,
+    register_cgm_user_routes,
+    resolve_public_base_url,
+)
+from ..cloudgameuid_config.cg_config import (
+    get_cgm_access_token,
+    get_cgm_config_ttl,
+    get_cgm_group_login_require_confirm,
+    get_cgm_login_qr,
+    get_cgm_login_ttl,
+    get_cgm_poll_interval,
+    get_cgm_public_url,
+    get_cgm_request_timeout,
+    get_cgm_server_url,
+    is_cgm_enabled,
+)
+from ..utils.resource.RESOURCE_PATH import (
+    CGM_BINDINGS_PATH,
+    CGM_SCHEDULES_PATH,
+    CGM_SCHEMA_CACHE_PATH,
+    TEMP_PATH,
+)
+from ..utils.sender import (
+    SendFunc,
+    build_command_regex,
+    is_bot_owner,
+    make_session_sender,
+    make_subscribe_sender,
+    mask_user_id,
+)
+
+try:
+    from gsuid_core.segment import MessageSegment
+except ImportError:  # pragma: no cover
+    MessageSegment = None  # type: ignore[assignment]
+
+_BINDING_STORE = CGMBindingStore(CGM_BINDINGS_PATH)
+_SCHEDULE_STORE = CGMGameScheduleStore(CGM_SCHEDULES_PATH)
+_SCHEMA_CACHE = CGMSchemaCacheStore(CGM_SCHEMA_CACHE_PATH, ttl_seconds=300.0)
+_SESSION_MANAGER = CGMSessionManager(
+    bindings=_BINDING_STORE,
+    schedules=_SCHEDULE_STORE,
+    login_store=CGM_LOGIN_STORE,
+)
+
+_AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
+_GAME_DAILY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _build_client() -> CloudGameManagerClient:
+    return CloudGameManagerClient(
+        base_url=get_cgm_server_url(),
+        access_token=get_cgm_access_token(),
+        timeout=get_cgm_request_timeout(),
+    )
+
+
+def _auto_daily_sub_name(game_id: str, account_tag: str) -> str:
+    return f"{_AUTO_DAILY_SUB_PREFIX}[{game_id}]{account_tag}"
+
+
+def _job_id_for_game(game_id: str) -> str:
+    return f"cloudgameuid_cgm_daily_{game_id.strip().lower()}"
+
+
+async def _register_auto_daily_subscribe(ev: Event, game_id: str, account: CGMBoundAccount) -> None:
+    sub_name = _auto_daily_sub_name(game_id, account.account_tag)
+    try:
+        existing = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
+        if existing:
+            await Subscribe.update_data_by_data(
+                {"task_name": sub_name, "uid": account.account_tag},
+                {
+                    "user_id": ev.user_id,
+                    "bot_id": ev.bot_id,
+                    "group_id": ev.group_id,
+                    "bot_self_id": ev.bot_self_id,
+                    "user_type": ev.user_type,
+                    "WS_BOT_ID": getattr(ev, "WS_BOT_ID", None),
+                },
+            )
+        else:
+            await gs_subscribe.add_subscribe(
+                "single",
+                sub_name,
+                ev,
+                extra_message=f"{game_id}:{account.alias}",
+                uid=account.account_tag,
+            )
+    except Exception as exc:
+        logger.warning(f"[CloudGameManager] 保存自动每日推送订阅失败({game_id}/{account.account_tag}): {exc}")
+
+
+async def _remove_auto_daily_subscribe(ev: Event | None, game_id: str, account: CGMBoundAccount, user_id: str = "") -> None:
+    sub_name = _auto_daily_sub_name(game_id, account.account_tag)
+    with suppress(Exception):
+        if ev is not None:
+            await gs_subscribe.delete_subscribe("single", sub_name, ev, uid=account.account_tag)
+        elif user_id:
+            await Subscribe.delete_row(user_id=str(user_id), task_name=sub_name, uid=account.account_tag)
+
+
+async def _resolve_auto_daily_sender(game_id: str, _user_id: str, account: CGMBoundAccount) -> SendFunc | None:
+    sub_name = _auto_daily_sub_name(game_id, account.account_tag)
+    try:
+        subs = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
+        if subs:
+            return make_subscribe_sender(subs[0])
+    except Exception as exc:
+        logger.warning(f"[CloudGameManager] 读取自动每日推送订阅失败({game_id}/{account.account_tag}): {exc}")
+    return None
+
+
+async def _sync_auto_daily_from_web(
+    game_id: str,
+    user_id: str,
+    account: CGMBoundAccount,
+    enabled: bool,
+    origin_event: Any = None,
+) -> None:
+    if enabled:
+        if origin_event is not None:
+            await _register_auto_daily_subscribe(origin_event, game_id, account)
+        else:
+            logger.warning(
+                f"[CloudGameManager] 网页开启自动每日缺少来源事件，无法注册推送订阅({game_id}/{account.account_tag})"
+            )
+    else:
+        await _remove_auto_daily_subscribe(origin_event, game_id, account, user_id=user_id)
+
+
+async def run_scheduled_auto_daily_for_game(game_id: str) -> list[str]:
+    gid = game_id.strip().lower()
+    if not is_cgm_enabled():
+        return [f"ℹ️ 未配置 CloudGameManager，跳过 {gid} 自动每日。"]
+    sched = _SCHEDULE_STORE.get(gid)
+    lock = _GAME_DAILY_LOCKS.setdefault(gid, asyncio.Lock())
+    if lock.locked():
+        return [f"⚠️ [{sched.display_name}] 上一次自动每日入队尚未完成，跳过本次重入。"]
+    async with lock:
+        try:
+            client = _build_client()
+        except CGMClientError as exc:
+            logger.warning(f"[CloudGameManager] 跳过 {gid} 定时自动每日: {exc.message}")
+            return [f"❌ {exc.message}"]
+        summaries = await _SESSION_MANAGER.enqueue_auto_daily_game(
+            client,
+            game_id=gid,
+            cmd_prefix=sched.trigger,
+            poll_interval=get_cgm_poll_interval(),
+            send_resolver=_resolve_auto_daily_sender,
+        )
+        logger.info(f"[CloudGameManager] [{gid}] 定时自动每日入队结果: {' | '.join(summaries)}")
+        return summaries
+
+
+async def run_scheduled_auto_daily_all() -> list[str]:
+    lines: list[str] = []
+    for sched in _SCHEDULE_STORE.list_all():
+        if not sched.auto_daily_enabled:
+            continue
+        summaries = await run_scheduled_auto_daily_for_game(sched.game_id)
+        lines.append(f"【{sched.display_name}】")
+        lines.extend(f"  {item}" for item in summaries)
+    return lines or ["ℹ️ 当前没有启用自动每日调度的游戏。"]
+
+
+def sync_game_schedule(game_id: str) -> None:
+    """Create, hot-reschedule, or remove the APScheduler cron job for a game."""
+    gid = game_id.strip().lower()
+    sched = _SCHEDULE_STORE.get(gid)
+    job_id = _job_id_for_game(gid)
+
+    async def _job_runner(_gid: str = gid) -> None:
+        if not _SCHEDULE_STORE.get(_gid).auto_daily_enabled:
+            return
+        try:
+            await run_scheduled_auto_daily_for_game(_gid)
+        except Exception as exc:
+            logger.exception(f"[CloudGameManager] [{_gid}] 定时自动每日执行异常: {exc}")
+
+    add_job = getattr(scheduler, "add_job", None)
+    remove_job = getattr(scheduler, "remove_job", None)
+    if not sched.auto_daily_enabled:
+        if callable(remove_job):
+            with suppress(Exception):
+                remove_job(job_id)
+        return
+
+    if callable(add_job):
+        with suppress(Exception):
+            add_job(
+                _job_runner,
+                "cron",
+                hour=sched.auto_daily_hour,
+                minute=sched.auto_daily_minute,
+                id=job_id,
+                name=f"cloudgameuid_cgm_daily_{gid}_job",
+                replace_existing=True,
+                misfire_grace_time=300,
+            )
+            logger.info(
+                f"[CloudGameManager] 已同步 [{sched.display_name}] 每日定时计划："
+                f"每天 {sched.auto_daily_time}（超时 {sched.task_timeout_minutes} 分钟）"
+            )
+
+
+def sync_all_game_schedules() -> None:
+    for sched in _SCHEDULE_STORE.list_all():
+        sync_game_schedule(sched.game_id)
+
+
+# ── Web Controllers & Route Registration ──
+
+_LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE)
+_CONFIG_CONTROLLER = UserTaskConfigWebController(
+    store=CGM_CONFIG_STORE,
+    bindings=_BINDING_STORE,
+    schedules=_SCHEDULE_STORE,
+    schema_cache=_SCHEMA_CACHE,
+    client_factory=_build_client,
+    auto_daily_sync=_sync_auto_daily_from_web,
+)
+_ADMIN_CONTROLLER = CGMAdminController(
+    schedules=_SCHEDULE_STORE,
+    bindings=_BINDING_STORE,
+    client_factory=_build_client,
+    on_schedule_changed=sync_game_schedule,
+)
+
+register_cgm_user_routes(
+    login_controller=_LOGIN_CONTROLLER,
+    config_controller=_CONFIG_CONTROLLER,
+)
+register_cgm_admin_page_and_api(_ADMIN_CONTROLLER)
+sync_all_game_schedules()
+
+
+# ── Per-Game Command Parser & Handlers ──
+
+_GAME_USER_SUBCOMMANDS: dict[str, str] = {
+    "": "help",
+    "帮助": "help",
+    "help": "help",
+    "重新登录": "relogin",
+    "重登": "relogin",
+    "网页登录": "relogin",
+    "relogin": "relogin",
+    "登录": "login",
+    "绑定": "login",
+    "login": "login",
+    "bind": "login",
+    "任务配置": "task_config_web",
+    "每日配置": "task_config_web",
+    "配置网页": "task_config_web",
+    "配置": "task_config_web",
+    "config": "task_config_web",
+    "用户列表": "users",
+    "已登录": "users",
+    "账号列表": "users",
+    "账号": "users",
+    "users": "users",
+    "切换用户": "switch",
+    "切换账号": "switch",
+    "切换": "switch",
+    "switch": "switch",
+    "删除账号": "unbind",
+    "解绑": "unbind",
+    "unbind": "unbind",
+    "开启自动每日": "auto_daily_on",
+    "打开自动每日": "auto_daily_on",
+    "关闭自动每日": "auto_daily_off",
+    "取消自动每日": "auto_daily_off",
+    "自动每日列表": "auto_daily_list",
+    "自动每日队列": "auto_daily_list",
+    "自动每日": "auto_daily_list",
+    "运行": "run",
+    "日常": "run",
+    "执行": "run",
+    "run": "run",
+    "单任务": "single",
+    "single": "single",
+    "状态": "status",
+    "status": "status",
+    "停止": "stop",
+    "强停": "stop",
+    "中断": "stop",
+    "stop": "stop",
+    "取消排队": "cancel_queue",
+    "取消": "cancel_queue",
+    "截图": "screenshot",
+    "screenshot": "screenshot",
+}
+
+_GAME_ADMIN_SUBCOMMANDS: dict[str, str] = {
+    "立即自动每日": "auto_daily_now",
+    "执行自动每日": "auto_daily_now",
+    "日志": "logs",
+    "logs": "logs",
+}
+
+_ALL_GAME_SUBCOMMANDS: dict[str, str] = {
+    **_GAME_USER_SUBCOMMANDS,
+    **_GAME_ADMIN_SUBCOMMANDS,
+}
+
+
+def parse_game_command(raw_text: str, trigger: str) -> tuple[bool, str, str]:
+    text = raw_text.strip()
+    trig = trigger.strip()
+    if not text or not trig:
+        return False, "", ""
+    if not text.lower().startswith(trig.lower()):
+        return False, "", ""
+
+    remainder = text[len(trig) :]
+    if trig.isascii() and remainder and remainder[0].isascii() and remainder[0].isalnum():
+        return False, "", ""
+
+    body = remainder.strip()
+    if not body:
+        return True, "help", ""
+
+    parts = body.split(maxsplit=1)
+    first = parts[0]
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    action = _ALL_GAME_SUBCOMMANDS.get(first.lower()) or _ALL_GAME_SUBCOMMANDS.get(first)
+    if action is not None:
+        return True, action, rest
+
+    for alias in sorted(_ALL_GAME_SUBCOMMANDS, key=len, reverse=True):
+        if not alias:
+            continue
+        if body.lower().startswith(alias.lower()):
+            tail = body[len(alias) :]
+            if alias.isascii() and tail and tail[0].isascii() and tail[0].isalnum():
+                continue
+            return True, _ALL_GAME_SUBCOMMANDS[alias], tail.strip()
+    return False, "", ""
+
+
+def _extract_raw_text(ev: Event) -> str:
+    regex_dict = getattr(ev, "regex_dict", None)
+    if isinstance(regex_dict, dict):
+        raw = str(regex_dict.get("raw") or "")
+        if raw:
+            return raw
+    return str(getattr(ev, "raw_text", "") or getattr(ev, "text", "") or "")
+
+
+def _is_group_event(ev: Event) -> bool:
+    user_type = str(getattr(ev, "user_type", "") or "").lower()
+    group_id = getattr(ev, "group_id", None)
+    return user_type == "group" or bool(group_id)
+
+
+def _format_game_help(game_id: str) -> str:
+    sched = _SCHEDULE_STORE.get(game_id)
+    cmd = sched.trigger
+    daily_text = (
+        f"每天 {sched.auto_daily_time}"
+        if sched.auto_daily_enabled
+        else f"已关闭（默认 {sched.auto_daily_time}）"
+    )
+    return "\n".join(
+        [
+            f"🎮 [{sched.display_name}] CloudGameManager 统一云游戏助手（触发词：{cmd}）",
+            f"• {cmd}登录[别名] / {cmd}重新登录[别名]：获取一次性安全网页登录链接（支持群聊与私聊）",
+            f"• {cmd}任务配置 / {cmd}配置：获取个人专属每日任务网页配置链接（独立配置你的任务与选项）",
+            f"• {cmd}用户列表[全部] / {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：管理已绑定账号",
+            f"• {cmd}运行[序号/别名] / {cmd}单任务<任务名>[ 别名]：按个人配置提交至全局共享队列执行",
+            f"• {cmd}开启自动每日[别名] / {cmd}关闭自动每日[别名] / {cmd}自动每日列表：自动每日（{daily_text}，超时 {sched.task_timeout_minutes} 分钟）",
+            f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队 / {cmd}截图：查看队列、停止或查看实时画面",
+            f"• [仅主人] {cmd}立即自动每日 / {cmd}日志[条数]：手动触发自动每日或查看日志",
+        ]
+    )
+
+
+async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None:
+    user_id = str(ev.user_id)
+    is_group = _is_group_event(ev)
+    public_url = resolve_public_base_url(get_cgm_public_url())
+    if not public_url:
+        await bot.send(
+            "❌ 未配置对外 HTTPS 反代地址（CGMPublicUrl），无法生成个人任务配置网页链接。\n"
+            "请管理员在插件配置或「云游戏管理控制台」中填写 HTTPS 地址。"
+        )
+        return
+
+    user_games = _BINDING_STORE.list_user_games(user_id)
+    if not user_games:
+        await bot.send("📭 你还没有绑定任何云游戏账号，请先发送登录指令（如 okww登录 / cg登录 okww）完成绑定。")
+        return
+
+    target_gid = game_id.strip().lower()
+    if target_gid and target_gid not in user_games:
+        sched = _SCHEDULE_STORE.get(target_gid)
+        await bot.send(f"📭 你还没有绑定 [{sched.display_name}] 账号，请先发送 {sched.trigger}登录 完成绑定。")
+        return
+    if not target_gid:
+        target_gid = next(iter(user_games.keys()))
+
+    ttl = get_cgm_config_ttl()
+    sess = CGM_CONFIG_STORE.create(
+        user_id=user_id,
+        initial_game_id=target_gid,
+        ttl_seconds=ttl,
+        source_is_group=is_group,
+        origin_event=ev,
+    )
+    config_url = f"{public_url}{CGM_USER_ROUTE_PREFIX}/config/{sess.token}"
+    sched = _SCHEDULE_STORE.get(target_gid)
+    msg = build_config_link_message(
+        user_id=user_id,
+        game_label=sched.display_name,
+        config_url=config_url,
+        ttl_seconds=ttl,
+        is_group=is_group,
+    )
+    await bot.send(msg)
+
+
+async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, rest: str) -> None:
+    gid = game_id.strip().lower()
+    sched = _SCHEDULE_STORE.get(gid)
+    cmd = sched.trigger
+    user_id = str(ev.user_id)
+    user_pm = getattr(ev, "user_pm", 6)
+    is_group = _is_group_event(ev)
+
+    if action == "help":
+        await bot.send(_format_game_help(gid))
+        return
+
+    if action == "task_config_web":
+        await issue_user_config_link(bot, ev, gid)
+        return
+
+    if action == "users":
+        show_all = rest.strip().lower() in {"全部", "all"}
+        if show_all:
+            if not is_bot_owner(user_pm):
+                await bot.send("❌ 仅 Bot 主人可查看全部用户列表。")
+                return
+            all_b = _BINDING_STORE.all_bindings_for_game(gid)
+            lines = [f"👥 [{sched.display_name}] 已绑定用户列表（全部）："]
+            if not all_b:
+                lines.append("（暂无绑定记录）")
+            for qq, (accs, active_alias) in all_b.items():
+                for acc in accs:
+                    tag = " [当前]" if acc.alias == active_alias else ""
+                    st = "有效" if acc.session_valid else "需重登"
+                    daily = " | 自动每日开" if acc.auto_daily else ""
+                    lines.append(f"• QQ {qq} | {acc.alias}{tag} ({acc.account_tag}) - {st}{daily}")
+            await bot.send("\n".join(lines))
+            return
+
+        accounts, active_alias = _BINDING_STORE.list_accounts(gid, user_id)
+        if not accounts:
+            await bot.send(f"📭 你还没有绑定 [{sched.display_name}] 账号，请先发送 {cmd}登录。")
+            return
+        lines = [f"👥 你已绑定的 [{sched.display_name}] 账号列表："]
+        for idx, acc in enumerate(accounts, start=1):
+            star = " ⭐[当前]" if acc.alias == active_alias else ""
+            st = "✅有效" if acc.session_valid else "⚠️需重登"
+            daily = " | ⏰自动每日" if acc.auto_daily else ""
+            tasks = ", ".join(acc.tasks) if acc.tasks else "默认"
+            custom = f" | 专属项:{len(acc.task_configs)}" if acc.task_configs else ""
+            lines.append(f"{idx}. {acc.alias}{star} | {st}{daily} | 任务:{tasks}{custom}")
+        lines.append(f"💡 发送 {cmd}任务配置 打开网页自定义每日任务与参数，或 {cmd}运行 立即执行。")
+        await bot.send("\n".join(lines))
+        return
+
+    if action == "switch":
+        if not rest:
+            await bot.send(f"用法：{cmd}切换<序号/别名>")
+            return
+        switched = _BINDING_STORE.switch_account(gid, user_id, rest)
+        if switched is None:
+            await bot.send(f"❌ 未找到已绑定账号「{rest}」。")
+            return
+        await bot.send(f"✅ 已切换当前 [{sched.display_name}] 账号为【{switched.alias}】。")
+        return
+
+    if action == "unbind":
+        if not rest:
+            await bot.send(f"用法：{cmd}解绑<序号/别名>")
+            return
+        removed = _BINDING_STORE.unbind_account(gid, user_id, rest)
+        if removed is None:
+            await bot.send(f"❌ 未找到已绑定账号「{rest}」。")
+            return
+        await _remove_auto_daily_subscribe(ev, gid, removed, user_id=user_id)
+        await bot.send(f"✅ 已解绑 [{sched.display_name}] 账号【{removed.alias}】。")
+        return
+
+    if action == "auto_daily_on":
+        acc, status_code = _BINDING_STORE.set_auto_daily(gid, user_id, rest or None, enabled=True)
+        if acc is None or status_code == "not_found":
+            await bot.send(f"❌ 未找到已绑定账号，请先发送 {cmd}登录。")
+            return
+        if status_code == "session_invalid":
+            await bot.send(f"⚠️ 账号【{acc.alias}】登录态已失效，请先发送 {cmd}重新登录 {acc.alias}。")
+            return
+        await _register_auto_daily_subscribe(ev, gid, acc)
+        await bot.send(
+            f"✅ 已开启 [{sched.display_name}] 账号【{acc.alias}】的自动每日（每天 {sched.auto_daily_time} 入队执行）。"
+        )
+        return
+
+    if action == "auto_daily_off":
+        acc, status_code = _BINDING_STORE.set_auto_daily(gid, user_id, rest or None, enabled=False)
+        if acc is None or status_code == "not_found":
+            await bot.send("❌ 未找到已绑定账号。")
+            return
+        await _remove_auto_daily_subscribe(ev, gid, acc, user_id=user_id)
+        await bot.send(f"✅ 已关闭 [{sched.display_name}] 账号【{acc.alias}】的自动每日。")
+        return
+
+    if action == "auto_daily_list":
+        queue = _BINDING_STORE.list_auto_daily_queue(gid, only_valid_session=False)
+        if not queue:
+            await bot.send(f"📭 当前 [{sched.display_name}] 自动每日队列为空（计划时间：每天 {sched.auto_daily_time}）。")
+            return
+        owner = is_bot_owner(user_pm)
+        lines = [f"⏰ [{sched.display_name}] 自动每日队列（每天 {sched.auto_daily_time}，超时 {sched.task_timeout_minutes} 分）："]
+        for idx, (qq, acc) in enumerate(queue, start=1):
+            shown = qq if (owner or qq == user_id) else mask_user_id(qq)
+            st = "✅有效" if acc.session_valid else "⚠️失效(跳过)"
+            lines.append(f"{idx}. QQ {shown} | {acc.alias} | {st}")
+        await bot.send("\n".join(lines))
+        return
+
+    # Actions requiring CloudGameManager connection
+    try:
+        client = _build_client()
+    except CGMClientError as exc:
+        await bot.send(f"❌ {exc.message}")
+        return
+
+    if action in ("login", "relogin"):
+        sender = make_session_sender(bot, ev, logger_tag=sched.display_name)
+        reply = await _SESSION_MANAGER.start_web_login(
+            client,
+            game_id=gid,
+            user_id=user_id,
+            requested_alias=rest or None,
+            send=sender,
+            cmd_prefix=cmd,
+            public_base_url=resolve_public_base_url(get_cgm_public_url()),
+            login_ttl=get_cgm_login_ttl(),
+            is_group=is_group,
+            require_chat_confirm=get_cgm_group_login_require_confirm(),
+            use_qr=get_cgm_login_qr(),
+            bot_id=str(getattr(ev, "bot_id", "") or ""),
+            temp_dir=TEMP_PATH,
+            poll_interval=min(3.0, get_cgm_poll_interval()),
+            force_relogin=(action == "relogin"),
+        )
+        if reply is not None:
+            await bot.send(reply)
+        return
+
+    if action == "run":
+        sender = make_session_sender(bot, ev, logger_tag=sched.display_name)
+        reply = await _SESSION_MANAGER.start_task(
+            client,
+            game_id=gid,
+            user_id=user_id,
+            selector=rest or None,
+            send=sender,
+            cmd_prefix=cmd,
+            poll_interval=get_cgm_poll_interval(),
+        )
+        await bot.send(reply)
+        return
+
+    if action == "single":
+        parts = rest.strip().split(maxsplit=1)
+        if not parts or not parts[0]:
+            await bot.send(f"用法：{cmd}单任务 <任务ID> [账号别名]")
+            return
+        task_name = parts[0]
+        selector = parts[1].strip() if len(parts) > 1 else None
+        sender = make_session_sender(bot, ev, logger_tag=sched.display_name)
+        reply = await _SESSION_MANAGER.start_task(
+            client,
+            game_id=gid,
+            user_id=user_id,
+            selector=selector,
+            send=sender,
+            cmd_prefix=cmd,
+            poll_interval=get_cgm_poll_interval(),
+            single_task_name=task_name,
+        )
+        await bot.send(reply)
+        return
+
+    if action == "status":
+        text = await _SESSION_MANAGER.format_queue_text(
+            client,
+            cmd_prefix=cmd,
+            viewer_user_id=user_id,
+            is_owner=is_bot_owner(user_pm),
+        )
+        await bot.send(text)
+        return
+
+    if action == "stop":
+        msg = await _SESSION_MANAGER.stop_current(
+            client,
+            user_id=user_id,
+            user_pm=user_pm,
+            game_id=gid,
+        )
+        await bot.send(msg)
+        return
+
+    if action == "cancel_queue":
+        msg = await _SESSION_MANAGER.cancel_queued(
+            client,
+            user_id=user_id,
+            user_pm=user_pm,
+            selector=rest or None,
+            game_id=gid,
+        )
+        await bot.send(msg)
+        return
+
+    if action == "screenshot":
+        if not is_bot_owner(user_pm):
+            # Allow only if caller owns the active queue task for this game
+            try:
+                snap = await client.get_queue_snapshot(history_limit=0)
+                cur = snap.get("current") if isinstance(snap, dict) else None
+                req = cur.get("requester") if isinstance(cur, dict) and isinstance(cur.get("requester"), dict) else {}
+                if not isinstance(cur, dict) or str(cur.get("game_id") or "").lower() != gid or str(req.get("user_id") or "") != user_id:
+                    await bot.send("⏳ 仅 Bot 主人或当前正在执行该游戏任务的用户可查看截图。")
+                    return
+            except CGMClientError as exc:
+                await bot.send(f"❌ 校验权限失败：{exc.message}")
+                return
+        try:
+            img_bytes, _ = await client.get_game_screenshot(gid)
+            if not img_bytes:
+                await bot.send("ℹ️ 当前没有可用画面截图。")
+                return
+            await bot.send(img_bytes)
+        except CGMClientError as exc:
+            await bot.send(f"❌ 获取截图失败：{exc.message}")
+        return
+
+    if action == "auto_daily_now":
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可手动触发自动每日。")
+            return
+        summaries = await run_scheduled_auto_daily_for_game(gid)
+        await bot.send("\n".join([f"🌅 [{sched.display_name}] 自动每日入队结果：", *summaries]))
+        return
+
+    if action == "logs":
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可查看后端日志。")
+            return
+        limit = 30
+        if rest.strip().isdigit():
+            limit = max(5, min(100, int(rest.strip())))
+        try:
+            entries = await client.get_game_logs(gid, limit=limit)
+            if not entries:
+                await bot.send("📭 暂无日志输出。")
+                return
+            lines = [f"📜 [{sched.display_name}] 最近 {len(entries)} 条日志："]
+            for entry in entries[-limit:]:
+                if isinstance(entry, dict):
+                    lines.append(f"[{entry.get('level', 'INFO')}] {entry.get('message', '')}")
+                else:
+                    lines.append(str(entry))
+            await bot.send("\n".join(lines))
+        except CGMClientError as exc:
+            await bot.send(f"❌ 获取日志失败：{exc.message}")
+        return
+
+
+# ── Unified `cg` Command Integration Helpers ──
+
+
+async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, cmd: str) -> bool:
+    """Handle CloudGameManager-backed unified `cg` commands; returns True if handled."""
+    user_id = str(ev.user_id)
+    user_pm = getattr(ev, "user_pm", 6)
+
+    if action == "confirm":
+        code = rest.strip()
+        if not code:
+            await bot.send(f"用法：{cmd}确认 <4位确认码>")
+            return True
+        msg = await _SESSION_MANAGER.confirm_group_login(user_id, code)
+        await bot.send(msg)
+        return True
+
+    if action == "config":
+        gid = _SCHEDULE_STORE.resolve_game_id(rest) if rest.strip() else ""
+        if rest.strip() and not gid:
+            await bot.send(f"❌ 未识别的游戏「{rest.strip()}」，可选：okww / m7a / okef / oknte / bgi。")
+            return True
+        await issue_user_config_link(bot, ev, gid or "")
+        return True
+
+    if action in ("login", "relogin", "run"):
+        parts = rest.strip().split(maxsplit=1)
+        if not parts or not parts[0]:
+            await bot.send(f"用法：{cmd}{action} <游戏名(okww/m7a/okef/oknte/bgi)> [账号别名]")
+            return True
+        gid = _SCHEDULE_STORE.resolve_game_id(parts[0])
+        if not gid:
+            await bot.send(f"❌ 未识别的游戏「{parts[0]}」，支持：okww(鸣潮) / m7a(星铁) / okef(终末地) / oknte(异环) / bgi(原神)。")
+            return True
+        sub_rest = parts[1].strip() if len(parts) > 1 else ""
+        await handle_game_command(bot, ev, gid, action, sub_rest)
+        return True
+
+    if action == "games":
+        if not is_cgm_enabled():
+            await bot.send("ℹ️ 尚未配置 CloudGameManager（CGMServerUrl）。")
+            return True
+        try:
+            client = _build_client()
+            catalog = await client.list_catalog()
+        except CGMClientError as exc:
+            await bot.send(f"❌ 获取 CloudGameManager 游戏列表失败：{exc.message}")
+            return True
+        lines = ["🎮 CloudGameManager 支持的云游戏列表："]
+        for item in catalog:
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            gid = str(spec.get("id") or "")
+            sched = _SCHEDULE_STORE.get(gid)
+            if item.get("installed"):
+                proc = item.get("process") if isinstance(item.get("process"), dict) else {}
+                st = "🟢运行中" if proc.get("running") else "🟡已安装(空闲)"
+            else:
+                st = "⚪未安装"
+            lines.append(
+                f"• {spec.get('game_name') or sched.display_name} ({gid}) | {st} | 触发词：{sched.trigger} | 每日：{sched.auto_daily_time} | 超时：{sched.task_timeout_minutes}分"
+            )
+        await bot.send("\n".join(lines))
+        return True
+
+    if not is_cgm_enabled():
+        return False
+
+    try:
+        client = _build_client()
+    except CGMClientError as exc:
+        await bot.send(f"❌ {exc.message}")
+        return True
+
+    if action == "queue":
+        await bot.send(
+            await _SESSION_MANAGER.format_queue_text(
+                client,
+                cmd_prefix=cmd,
+                viewer_user_id=user_id,
+                is_owner=is_bot_owner(user_pm),
+            )
+        )
+        return True
+
+    if action == "stop":
+        await bot.send(await _SESSION_MANAGER.stop_current(client, user_id=user_id, user_pm=user_pm))
+        return True
+
+    if action == "cancel":
+        await bot.send(
+            await _SESSION_MANAGER.cancel_queued(
+                client,
+                user_id=user_id,
+                user_pm=user_pm,
+                selector=rest or None,
+            )
+        )
+        return True
+
+    if action == "clear":
+        await bot.send(await _SESSION_MANAGER.clear_queue(client, user_pm=user_pm, stop_active=False))
+        return True
+
+    if action == "stop_all":
+        await bot.send(await _SESSION_MANAGER.clear_queue(client, user_pm=user_pm, stop_active=True))
+        return True
+
+    if action == "auto_daily_now":
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可手动触发全部云游戏自动每日队列。")
+            return True
+        lines = await run_scheduled_auto_daily_all()
+        await bot.send("\n".join(["🌅 已触发 CloudGameManager 全部启用游戏的自动每日入队：", *lines]))
+        return True
+
+    return False
+
+
+# ── Register Per-Game SVs (okww / m7a / okef / oknte / bgi) ──
+
+
+def _register_per_game_svs() -> None:
+    for gid in SUPPORTED_GAME_IDS:
+        sched = _SCHEDULE_STORE.get(gid)
+        trig = sched.trigger
+        sv_user = SV(f"云游戏CGM_{gid}", priority=4)
+        sv_admin = SV(f"云游戏CGM_{gid}_管理", pm=1, priority=4)
+
+        user_pattern = build_command_regex(
+            (trig,),
+            [k for k in _GAME_USER_SUBCOMMANDS if k],
+            allow_bare_triggers=(trig,),
+            exclude_subcommands=list(_GAME_ADMIN_SUBCOMMANDS.keys()),
+        )
+        admin_pattern = build_command_regex(
+            (trig,),
+            list(_GAME_ADMIN_SUBCOMMANDS.keys()),
+            exclude_subcommands=[k for k in _GAME_USER_SUBCOMMANDS if k],
+        )
+
+        def _make_user_handler(_gid: str) -> Any:
+            async def _handler(bot: Bot, ev: Event) -> None:
+                if not is_cgm_enabled():
+                    return
+                current_trig = _SCHEDULE_STORE.get(_gid).trigger
+                matched, action, rest = parse_game_command(_extract_raw_text(ev), current_trig)
+                if not matched or action not in set(_GAME_USER_SUBCOMMANDS.values()):
+                    return
+                await handle_game_command(bot, ev, _gid, action, rest)
+
+            _handler.__name__ = f"cgm_{_gid}_user_dispatch"
+            return _handler
+
+        def _make_admin_handler(_gid: str) -> Any:
+            async def _handler(bot: Bot, ev: Event) -> None:
+                if not is_cgm_enabled():
+                    return
+                current_trig = _SCHEDULE_STORE.get(_gid).trigger
+                matched, action, rest = parse_game_command(_extract_raw_text(ev), current_trig)
+                if not matched or action not in set(_GAME_ADMIN_SUBCOMMANDS.values()):
+                    return
+                await handle_game_command(bot, ev, _gid, action, rest)
+
+            _handler.__name__ = f"cgm_{_gid}_admin_dispatch"
+            return _handler
+
+        sv_user.on_regex(user_pattern, block=False)(_make_user_handler(gid))
+        sv_admin.on_regex(admin_pattern, block=False)(_make_admin_handler(gid))
+
+
+_register_per_game_svs()
+
+
+async def shutdown_cgm() -> None:
+    await _SESSION_MANAGER.shutdown()
+    CGM_LOGIN_STORE.clear()
+    CGM_CONFIG_STORE.clear()
+    await close_cgm_http_clients()

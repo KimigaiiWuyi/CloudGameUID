@@ -1,0 +1,71 @@
+{
+  "title": "CloudGame Console",
+  "subtitle": "Install cloud games from CloudGameManager and configure per-game daily run times & timeouts",
+  "btn": {
+    "refresh": "Refresh"
+  },
+  "conn": {
+    "title": "CloudGameManager Connection",
+    "serverUrl": "CloudGameManager URL",
+    "accessToken": "Access Token (Bearer Token)",
+    "publicUrl": "Public HTTPS Reverse-Proxy URL",
+    "save": "Save Connection",
+    "test": "Test Connection",
+    "migrate": "Migrate Legacy OK-WW Bindings",
+    "tokenSetPlaceholder": "Token configured (leave blank to keep)",
+    "tokenEmptyPlaceholder": "Enter CloudGameManager CGM_ACCESS_TOKEN",
+    "disconnected": "Disconnected",
+    "unconfigured": "Unconfigured",
+    "saved": "Connection saved",
+    "testOk": "Connected",
+    "testFail": "Connection failed",
+    "migrated": "Migrated: {imported} imported, {skipped} skipped"
+  },
+  "store": {
+    "title": "Cloud Game Store & Installer",
+    "desc": "Pick a supported game from the CloudGameManager catalog dropdown to install, update, or control its service.",
+    "selectLabel": "Select Cloud Game (Catalog)",
+    "branchLabel": "Git Branch (optional)",
+    "install": "Install",
+    "update": "Update",
+    "start": "Start",
+    "stop": "Stop",
+    "restart": "Restart",
+    "uninstall": "Uninstall",
+    "empty": "No catalog entries found",
+    "needConnect": "Connect to CloudGameManager first",
+    "confirmUninstall": "Uninstall {game}? (User data will be kept)"
+  },
+  "sched": {
+    "title": "Per-Game Daily Schedule & Timeout",
+    "hotTip": "Schedule changes apply immediately without restart",
+    "selectGame": "Select Game to Configure",
+    "enabledLabel": "Auto-Daily Schedule",
+    "enabledText": "Enable scheduled daily queue execution for this game",
+    "dailyTime": "Daily Run Time (HH:MM)",
+    "timeout": "Task Timeout (minutes, 1-180)",
+    "trigger": "Shortcut Command Trigger (reload required)",
+    "defaultTasks": "Default Daily Tasks (comma-separated)",
+    "save": "Save Game Config",
+    "saved": "Saved schedule & timeout for {game}",
+    "disabledShort": "off"
+  },
+  "status": {
+    "unknown": "Unknown",
+    "notInstalled": "Not Installed",
+    "running": "Running",
+    "stopped": "Installed · Stopped"
+  },
+  "job": {
+    "succeeded": "succeeded",
+    "failed": "failed"
+  },
+  "table": {
+    "game": "Game",
+    "status": "Backend Status",
+    "dailyTime": "Daily Time",
+    "timeout": "Timeout (min)",
+    "trigger": "Trigger",
+    "accounts": "Accounts / Auto-Daily"
+  }
+}

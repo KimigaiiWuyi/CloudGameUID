@@ -1,0 +1,562 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import tempfile
+import typing
+from typing import Any
+import unittest
+from urllib.parse import urlparse
+
+from support import ROOT, load_modules, stub_module
+
+
+class _FakeTimeoutError(Exception):
+    pass
+
+
+class _FakeHTTPError(Exception):
+    pass
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int = 200, json_data: Any = None, content: bytes = b"", headers: dict[str, str] | None = None):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.headers = dict(headers or {})
+        if json_data is not None and not content:
+            self.content = json.dumps(json_data, ensure_ascii=False).encode("utf-8")
+            self.headers.setdefault("content-type", "application/json")
+        else:
+            self.content = content
+
+    def json(self) -> Any:
+        if self._json_data is not None:
+            return self._json_data
+        return json.loads(self.content.decode("utf-8"))
+
+
+class _FakeAsyncClient:
+    def __init__(self, handler):
+        self._handler = handler
+        self.is_closed = False
+
+    async def request(self, method: str, url: str, *, json=None, params=None, headers=None, timeout=None):
+        _ = timeout
+        parsed = urlparse(url)
+        return self._handler(method, parsed.path, json, params or {}, headers or {})
+
+    async def aclose(self) -> None:
+        self.is_closed = True
+
+
+def _httpx_stub():
+    return stub_module(
+        "httpx",
+        AsyncClient=_FakeAsyncClient,
+        TimeoutException=_FakeTimeoutError,
+        HTTPError=_FakeHTTPError,
+    )
+
+
+def _collect_leaf_keys(obj: dict, prefix: str = "") -> set[str]:
+    out: set[str] = set()
+    for k, v in obj.items():
+        full = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            out |= _collect_leaf_keys(v, full)
+        else:
+            out.add(full)
+    return out
+
+
+class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.loaded = load_modules(
+            [
+                "CloudGameUID/utils/sender.py",
+                "CloudGameUID/cloudgameuid_manager/schedules.py",
+                "CloudGameUID/cloudgameuid_manager/bindings.py",
+                "CloudGameUID/cloudgameuid_manager/client.py",
+                "CloudGameUID/cloudgameuid_manager/user_web.py",
+            ],
+            {"httpx": _httpx_stub()},
+        )
+        self.schedules_mod = self.loaded["CloudGameUID/cloudgameuid_manager/schedules.py"]
+        self.bindings_mod = self.loaded["CloudGameUID/cloudgameuid_manager/bindings.py"]
+        self.client_mod = self.loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+        self.user_web_mod = self.loaded["CloudGameUID/cloudgameuid_manager/user_web.py"]
+
+    async def test_group_login_claim_cookie_qq_gate_and_rate_limits(self) -> None:
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = method, body, params, headers
+            if path.endswith("/login/code/send"):
+                return _FakeResponse(200, {"success": True, "data": {"logged_in": False, "stage": "code_sent"}})
+            if path.endswith("/login/submit"):
+                return _FakeResponse(200, {"success": False, "message": "验证码错误", "data": {"logged_in": False}})
+            if path.endswith("/login/status"):
+                return _FakeResponse(200, {"success": True, "data": {"logged_in": False, "stage": "need_login"}})
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+        store = self.user_web_mod.UnifiedLoginSessionStore()
+        ctrl = self.user_web_mod.UnifiedLoginWebController(
+            store,
+            sms_cooldown_seconds=60.0,
+            max_sms_sends=2,
+            max_verify_failures=2,
+            max_qq_failures=3,
+        )
+        sess = store.create(
+            game_id="okww",
+            game_label="鸣潮 (OK-WW)",
+            user_id="123456789",
+            alias="大号",
+            account_tag="okww_123456789_main",
+            cgm_task_id="t1",
+            client=client,
+            login_modes=["phone_sms", "captcha"],
+            source_is_group=True,
+            require_chat_confirm=False,
+        )
+
+        # First visit acquires claim cookie
+        status, html_text, claim1 = ctrl.get_page(sess.token, None)
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(claim1)
+        self.assertIn("12***89", html_text)
+
+        # Second browser without cookie gets 403 claim_conflict
+        status2, _, claim2 = ctrl.get_page(sess.token, None)
+        self.assertEqual(status2, 403)
+        self.assertIsNone(claim2)
+
+        # API blocked before QQ verification
+        st_pre, body_pre = await ctrl.get_status(sess.token, cookie_val=claim1)
+        self.assertEqual(st_pre, 403)
+        self.assertTrue(body_pre.get("need_qq_verify"))
+
+        # Wrong QQ fails; right QQ unlocks
+        st_bad, _ = ctrl.verify_qq(sess.token, "999999999", cookie_val=claim1)
+        self.assertEqual(st_bad, 403)
+        st_ok, body_ok = ctrl.verify_qq(sess.token, "123456789", cookie_val=claim1)
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(body_ok.get("qq_verified"))
+
+        # SMS rate limit
+        st_sms1, _ = await ctrl.login_code_send(sess.token, cookie_val=claim1)
+        self.assertEqual(st_sms1, 200)
+        st_sms2, body_sms2 = await ctrl.login_code_send(sess.token, cookie_val=claim1)
+        self.assertEqual(st_sms2, 429)
+        self.assertGreater(body_sms2.get("sms_countdown", 0), 0)
+
+        # Verify failure lockout revokes token on 2nd failure
+        st_sub1, _ = await ctrl.login_submit(sess.token, cookie_val=claim1)
+        self.assertEqual(st_sub1, 400)
+        st_sub2, body_sub2 = await ctrl.login_submit(sess.token, cookie_val=claim1)
+        self.assertEqual(st_sub2, 429)
+        self.assertTrue(body_sub2.get("expired"))
+        self.assertIsNone(store.get(sess.token))
+
+    async def test_user_task_config_controller_isolation_both_schemas_and_save(self) -> None:
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = method, body, headers
+            if path == "/api/games/okww/api/tasks":
+                self.assertEqual(params.get("auto_wake"), "true")
+                return _FakeResponse(
+                    200,
+                    {"success": True, "data": [{"class_name": "DailyTask", "name": "每日任务"}]},
+                )
+            if path == "/api/games/okww/api/tasks/DailyTask/config":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "class_name": "DailyTask",
+                            "name": "每日任务",
+                            "fields": [
+                                {"key": "Exit After Task", "label": "完成后退出", "kind": "boolean", "value": True},
+                                {"key": "Use Stamina", "label": "清体力", "kind": "boolean", "value": True},
+                            ],
+                        },
+                    },
+                )
+            if path == "/api/games/bgi/api/tasks":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "tasks": [{"id": "one_dragon", "name": "一条龙"}],
+                            "one_dragon_configs": ["方案A", "方案B"],
+                            "plans": [{"id": "p1", "name": "日常计划"}],
+                        },
+                    },
+                )
+            if path == "/api/games/bgi/api/tasks/one_dragon/config":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {"task_id": "one_dragon", "section": "AutoDomain", "config": {"RoundNum": 4, "Enable": True}},
+                    },
+                )
+            return _FakeResponse(404, {"success": False, "message": "not found"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            cfg_store = self.user_web_mod.UserTaskConfigSessionStore()
+
+            bindings.bind_account("okww", "10001", "鸣潮1", "okww_10001_1", session_valid=True)
+            bindings.bind_account("bgi", "10001", "原神1", "bgi_10001_1", session_valid=True)
+            bindings.bind_account("okww", "20002", "他人号", "okww_20002_1", session_valid=True)
+
+            sync_events: list[tuple[str, str, str, bool, Any]] = []
+
+            async def _on_auto_daily_sync(gid, uid, acc, enabled, origin_ev):
+                sync_events.append((gid, uid, acc.account_tag, enabled, origin_ev))
+
+            origin_ev = {"event": "fake_group_event", "user_id": "10001"}
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            ctrl = self.user_web_mod.UserTaskConfigWebController(
+                store=cfg_store,
+                bindings=bindings,
+                schedules=schedules,
+                schema_cache=cache,
+                client_factory=lambda: client,
+                auto_daily_sync=_on_auto_daily_sync,
+                max_qq_failures=2,
+            )
+            sess = cfg_store.create(
+                user_id="10001",
+                initial_game_id="okww",
+                ttl_seconds=600,
+                source_is_group=True,
+                origin_event=origin_ev,
+            )
+
+            # Group config link enforces first-visit claim cookie + QQ gate
+            st_p1, html_p1, cfg_claim = ctrl.get_page(sess.token, None)
+            self.assertEqual(st_p1, 200)
+            self.assertIsNotNone(cfg_claim)
+            self.assertIn("1***1", html_p1)
+            st_p2, _, cfg_claim2 = ctrl.get_page(sess.token, None)
+            self.assertEqual(st_p2, 403)
+            self.assertIsNone(cfg_claim2)
+
+            # Blocked before QQ verify
+            st_pre, body_pre = await ctrl.get_state(sess.token, cookie_val=cfg_claim)
+            self.assertEqual(st_pre, 403)
+            self.assertTrue(body_pre.get("need_qq_verify"))
+
+            # Wrong QQ fails; right QQ unlocks
+            st_bad_qq, _ = ctrl.verify_qq(sess.token, "20002", cookie_val=cfg_claim)
+            self.assertEqual(st_bad_qq, 403)
+            st_good_qq, _ = ctrl.verify_qq(sess.token, "10001", cookie_val=cfg_claim)
+            self.assertEqual(st_good_qq, 200)
+
+            # State only exposes user 10001's accounts (never 20002)
+            st, state_body = await ctrl.get_state(sess.token, cookie_val=cfg_claim)
+            self.assertEqual(st, 200)
+            all_tags = [a["account_tag"] for g in state_body["games"] for a in g["accounts"]]
+            self.assertIn("okww_10001_1", all_tags)
+            self.assertNotIn("okww_20002_1", all_tags)
+
+            # Fetch OK-WW schema (fields[] mode)
+            st_okww, okww_schema = await ctrl.get_game_schema(sess.token, "okww", refresh=True, cookie_val=cfg_claim)
+            self.assertEqual(st_okww, 200)
+            fields = okww_schema["schema"]["task_configs"]["DailyTask"]["fields"]
+            exit_field = next(f for f in fields if f["key"] == "Exit After Task")
+            self.assertTrue(exit_field["locked"])
+
+            # Fetch BGI schema (json_kv mode + one_dragon_configs + plans)
+            st_bgi, bgi_schema = await ctrl.get_game_schema(sess.token, "bgi", refresh=True, cookie_val=cfg_claim)
+            self.assertEqual(st_bgi, 200)
+            self.assertEqual(bgi_schema["schema"]["one_dragon_configs"], ["方案A", "方案B"])
+            bgi_fields = bgi_schema["schema"]["task_configs"]["one_dragon"]["fields"]
+            self.assertEqual({f["key"] for f in bgi_fields}, {"RoundNum", "Enable"})
+
+            # Cannot mutate another user's account
+            st_cross, _ = await ctrl.save_account_config(
+                sess.token,
+                {"game_id": "okww", "account_tag": "okww_20002_1", "tasks": ["DailyTask"]},
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_cross, 404)
+
+            # Save own config cleanly (enforcing locked field AND syncing gs_subscribe with origin_ev on auto_daily=True)
+            st_save, saved_body = await ctrl.save_account_config(
+                sess.token,
+                {
+                    "game_id": "okww",
+                    "account_tag": "okww_10001_1",
+                    "auto_daily": True,
+                    "tasks": ["DailyTask"],
+                    "task_configs": {"DailyTask": {"Exit After Task": False, "Use Stamina": False}},
+                },
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_save, 200)
+            self.assertTrue(saved_body["account"]["task_configs"]["DailyTask"]["Exit After Task"])
+            self.assertFalse(saved_body["account"]["task_configs"]["DailyTask"]["Use Stamina"])
+            self.assertEqual(sync_events, [("okww", "10001", "okww_10001_1", True, origin_ev)])
+
+            # HTTPS cookie detection helper
+            class _Req:
+                def __init__(self, scheme: str, xfp: str = "") -> None:
+                    self.url = type("U", (), {"scheme": scheme})()
+                    self.headers = {"x-forwarded-proto": xfp} if xfp else {}
+
+            self.assertTrue(self.user_web_mod._is_https_request(_Req("https")))
+            self.assertTrue(self.user_web_mod._is_https_request(_Req("http", "https")))
+            self.assertFalse(self.user_web_mod._is_https_request(_Req("http")))
+
+    async def test_admin_static_assets_locales_and_route_type_hints(self) -> None:
+        static_dir = ROOT / "CloudGameUID" / "web" / "admin"
+        self.assertTrue(static_dir.is_dir())
+        allowed_suffixes = {".html", ".js", ".css", ".json", ".png", ".svg", ".ico"}
+        for f in static_dir.rglob("*"):
+            if f.is_file():
+                self.assertIn(f.suffix.lower(), allowed_suffixes, f"Disallowed file in static_dir: {f}")
+
+        zh = json.loads((static_dir / "locales" / "zh-CN.json").read_text(encoding="utf-8"))
+        en = json.loads((static_dir / "locales" / "en-US.json").read_text(encoding="utf-8"))
+        ja = json.loads((static_dir / "locales" / "ja-JP.json").read_text(encoding="utf-8"))
+        self.assertEqual(_collect_leaf_keys(zh), _collect_leaf_keys(en))
+        self.assertEqual(_collect_leaf_keys(zh), _collect_leaf_keys(ja))
+
+        registered_user_routes: list = []
+
+        class _FakeApp:
+            def _reg(self, method: str, path: str):
+                def deco(fn):
+                    registered_user_routes.append((method, path, fn))
+                    return fn
+                return deco
+
+            def get(self, path: str, **_kw):
+                return self._reg("GET", path)
+
+            def post(self, path: str, **_kw):
+                return self._reg("POST", path)
+
+            def put(self, path: str, **_kw):
+                return self._reg("PUT", path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            login_ctrl = self.user_web_mod.UnifiedLoginWebController()
+            cfg_ctrl = self.user_web_mod.UserTaskConfigWebController(
+                store=self.user_web_mod.UserTaskConfigSessionStore(),
+                bindings=bindings,
+                schedules=schedules,
+                schema_cache=cache,
+                client_factory=lambda: None,  # type: ignore[arg-type, return-value]
+            )
+            fake_app = _FakeApp()
+            self.user_web_mod.register_cgm_user_routes(
+                login_controller=login_ctrl,
+                config_controller=cfg_ctrl,
+                app=fake_app,
+            )
+            self.assertGreaterEqual(len(registered_user_routes), 20)
+            for method, path, fn in registered_user_routes:
+                self.assertTrue(path.startswith("/api/cloudgameuid/u/"), f"Bad route prefix: {path}")
+                hints = typing.get_type_hints(fn, fn.__globals__)
+                self.assertIsInstance(hints, dict, f"Failed type hints on {method} {path}")
+
+    async def test_admin_controller_hot_reschedule_and_legacy_deprecation_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "CloudGameUID"
+            res_root.mkdir(parents=True, exist_ok=True)
+            registered_svs: list[tuple[str, dict, str]] = []
+            scheduled_jobs: list[tuple[str, dict]] = []
+            registered_pages: list[dict] = []
+            registered_admin_routes: list[tuple[str, str, object]] = []
+
+            class _FakeSV:
+                def __init__(self, name: str, **kwargs):
+                    self.name = name
+                    self.kwargs = kwargs
+
+                def on_regex(self, pattern: str, **_kw):
+                    def deco(fn):
+                        registered_svs.append((self.name, self.kwargs, pattern))
+                        return fn
+                    return deco
+
+            class _FakeScheduler:
+                def add_job(self, func, trigger, **kwargs):
+                    _ = func, trigger
+                    scheduled_jobs.append((kwargs.get("id", ""), kwargs))
+
+                def remove_job(self, job_id: str):
+                    _ = job_id
+
+                def scheduled_job(self, *_args, **kwargs):
+                    def deco(fn):
+                        scheduled_jobs.append((kwargs.get("id", fn.__name__), kwargs))
+                        return fn
+                    return deco
+
+            class _DummyField:
+                def __init__(self, title, desc, data=None, **kw):
+                    self.title = title
+                    self.desc = desc
+                    self.data = data
+                    self.kw = kw
+
+            class _DummyStringConfig:
+                def __init__(self, _name, _path, default):
+                    self._default = {k: _DummyField(v.title, v.desc, v.data, **v.kw) for k, v in default.items()}
+
+                def get_config(self, key: str):
+                    return self._default[key]
+
+                def set_config(self, key: str, value):
+                    self._default[key].data = value
+                    return True
+
+            class _FakeDepends:
+                def __init__(self, dep):
+                    self.dependency = dep
+
+            def _fake_require_admin():
+                return {"role": "admin"}
+
+            class _FakePluginAPI:
+                def __init__(self, plugin=None, *, prefix=None, auth=True, tag=None):
+                    _ = tag
+                    self.prefix = prefix or f"/api/{(plugin or 'plugin').lower()}"
+                    self.auth = auth
+
+                def _reg(self, method, path):
+                    def deco(fn):
+                        registered_admin_routes.append((method, self.prefix + path, fn))
+                        return fn
+                    return deco
+
+                def get(self, path):
+                    return self._reg("GET", path)
+
+                def post(self, path):
+                    return self._reg("POST", path)
+
+                def put(self, path):
+                    return self._reg("PUT", path)
+
+                def delete(self, path):
+                    return self._reg("DELETE", path)
+
+            def _fake_register_plugin_page(**kwargs):
+                registered_pages.append(kwargs)
+
+            stubs = {
+                "httpx": _httpx_stub(),
+                "fastapi": stub_module("fastapi", Depends=_FakeDepends),
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_FakeScheduler()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.data_store": stub_module("gsuid_core.data_store", get_res_path=lambda _name: res_root),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module("gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_FakeSV),
+                "gsuid_core.webconsole.app_app": stub_module("gsuid_core.webconsole.app_app", app=None),
+                "gsuid_core.webconsole.web_api": stub_module("gsuid_core.webconsole.web_api", require_admin=_fake_require_admin),
+                "gsuid_core.webconsole.plugin_page": stub_module(
+                    "gsuid_core.webconsole.plugin_page",
+                    PluginAPI=_FakePluginAPI,
+                    register_plugin_page=_fake_register_plugin_page,
+                    api_ok=lambda data, msg="ok": {"status": 0, "msg": msg, "data": data},
+                    api_fail=lambda msg, status=1: {"status": status, "msg": msg, "data": None},
+                ),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyField,
+                    GsDivider=_DummyField,
+                    GsFloatConfig=_DummyField,
+                    GsIntConfig=_DummyField,
+                    GsListStrConfig=_DummyField,
+                    GsStrConfig=_DummyField,
+                    GsTimeRConfig=_DummyField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_manager/schedules.py",
+                    "CloudGameUID/cloudgameuid_manager/bindings.py",
+                    "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/user_web.py",
+                    "CloudGameUID/cloudgameuid_manager/session.py",
+                    "CloudGameUID/cloudgameuid_manager/admin_api.py",
+                    "CloudGameUID/cloudgameuid_manager/__init__.py",
+                ],
+                stubs,
+            )
+
+            cfg_def = loaded["CloudGameUID/cloudgameuid_config/config_default.py"]
+            cg_cfg = loaded["CloudGameUID/cloudgameuid_config/cg_config.py"]
+            mgr_init = loaded["CloudGameUID/cloudgameuid_manager/__init__.py"]
+
+            # Secret & Deprecation markers
+            self.assertTrue(cfg_def.CONFIG_DEFAULT["CGMAccessToken"].kw.get("secret"))
+            self.assertTrue(cfg_def.CONFIG_DEFAULT["SRAServerUrl"].title.startswith("[已废弃]"))
+            self.assertTrue(cfg_def.CONFIG_DEFAULT["OKWWServerUrl"].title.startswith("[已废弃]"))
+
+            # Legacy compatibility vs CGM precedence
+            cg_cfg.cgconfig.set_config("OKWWServerUrl", "http://127.0.0.1:5074")
+            self.assertTrue(cg_cfg.is_legacy_okww_active())
+            cg_cfg.cgconfig.set_config("CGMServerUrl", "http://127.0.0.1:15080")
+            self.assertFalse(cg_cfg.is_legacy_okww_active())
+            cg_cfg.cgconfig.set_config("EnableLegacyDirectAdapters", True)
+            self.assertTrue(cg_cfg.is_legacy_okww_active())
+
+            # Plugin page registered with 3 locales and clean static_dir
+            self.assertEqual(len(registered_pages), 1)
+            self.assertEqual(registered_pages[0]["page_id"], "console")
+            self.assertEqual(set(registered_pages[0]["title_i18n"].keys()), {"zh-CN", "en-US", "ja-JP"})
+
+            # All admin API routes resolve type hints cleanly in module globals
+            self.assertGreaterEqual(len(registered_admin_routes), 12)
+            for method, path, fn in registered_admin_routes:
+                self.assertTrue(path.startswith("/api/cloudgameuid/admin/"))
+                hints = typing.get_type_hints(fn, fn.__globals__)
+                self.assertIsInstance(hints, dict, f"Bad hints on {method} {path}")
+
+            # Updating schedule via admin controller hot-reschedules APScheduler job
+            before_jobs = len(scheduled_jobs)
+            ok, _, saved = mgr_init._ADMIN_CONTROLLER.update_schedule(
+                "oknte",
+                {"auto_daily_time": "08:20", "task_timeout_minutes": 50},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(saved["auto_daily_time"], "08:20")
+            self.assertEqual(len(scheduled_jobs), before_jobs + 1)
+            self.assertEqual(scheduled_jobs[-1][0], "cloudgameuid_cgm_daily_oknte")
+            self.assertEqual(scheduled_jobs[-1][1]["hour"], 8)
+            self.assertEqual(scheduled_jobs[-1][1]["minute"], 20)
+            self.assertTrue(scheduled_jobs[-1][1]["replace_existing"])
+
+            # Natural chat must not match any CGM per-game SV regex
+            for sv_name, _, pattern in registered_svs:
+                for chat in ("你好", "okww好玩吗", "m7a是什么", "bgi攻略", "okef怎么样", "oknte什么时候公测"):
+                    self.assertIsNone(re.search(pattern, chat), f"{sv_name} matched chat: {chat}")
+
+
+if __name__ == "__main__":
+    unittest.main()

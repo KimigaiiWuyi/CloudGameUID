@@ -24,6 +24,7 @@ from ..cloudgameuid_config.cg_config import (
     get_sra_task_timeout_seconds,
     get_sra_template_config,
     get_sra_trigger,
+    is_legacy_sra_active,
 )
 from ..cloudgameuid_core.coordinator import GLOBAL_COORDINATOR
 from ..cloudgameuid_core.registry import GLOBAL_GAME_REGISTRY, CloudGameAdapterInfo
@@ -374,6 +375,7 @@ def _format_help(cmd: str) -> str:
     hour, minute = get_sra_auto_daily_time()
     return "\n".join(
         [
+            "⚠️ [已废弃] 旧版直连 SRA 适配器已进入废弃状态，建议迁移至 CloudGameManager 统一后端（m7a 三月七小助手）。",
             f"🤖 StarRailAssistant (SRA) 助手指令（前缀：{cmd}，指令间无需空格，与其它云游戏共享排队）",
             f"• {cmd}扫码登录[别名]：获取云游戏二维码，扫码保存 Cookie 并绑定当前 QQ",
             f"• {cmd}用户列表[全部]：查看已绑定账号及 Cookie/自动每日状态（主人可查全部）",
@@ -501,6 +503,8 @@ async def run_scheduled_auto_daily() -> list[str]:
     misfire_grace_time=300,
 )
 async def cloudgameuid_sra_auto_daily_job() -> None:
+    if not is_legacy_sra_active():
+        return
     if _AUTO_DAILY_LOCK.locked():
         logger.warning("[SRA] 上一次定时自动每日入队尚未完成，跳过本次重入")
         return
@@ -1181,6 +1185,8 @@ _SRA_ADMIN_PATTERN = build_command_regex(
 
 @sv_sra.on_regex(_SRA_USER_PATTERN, block=False)
 async def sra_dispatch(bot: Bot, ev: Event) -> None:
+    if not is_legacy_sra_active():
+        return
     matched, action, rest = parse_sra_command(_extract_raw_text(ev), get_sra_trigger())
     if not matched or action not in _USER_ACTIONS:
         return
@@ -1189,7 +1195,16 @@ async def sra_dispatch(bot: Bot, ev: Event) -> None:
 
 @sv_sra_admin.on_regex(_SRA_ADMIN_PATTERN, block=False)
 async def sra_admin_dispatch(bot: Bot, ev: Event) -> None:
+    if not is_legacy_sra_active():
+        return
     matched, action, rest = parse_sra_command(_extract_raw_text(ev), get_sra_trigger())
     if not matched or action not in _ADMIN_ACTIONS:
         return
     await handle_sra_command(bot, ev, action, rest)
+
+
+if is_legacy_sra_active():
+    logger.warning(
+        "[CloudGameUID] 旧版直连 SRA 适配器处于废弃状态（已检测到 SRAServerUrl 或启用兼容开关），"
+        "请尽快迁移至 CloudGameManager 统一后端（m7a）。"
+    )

@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudGameUID Console</title>
+  <link rel="stylesheet" href="./app.css" />
+  <script src="/plugin-pages/_sdk/gshub-plugin.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="page-head">
+      <div>
+        <h1 data-i18n="title">云游戏管理控制台</h1>
+        <p class="muted" data-i18n="subtitle">统一管理 CloudGameManager 游戏商店安装、各游戏每日执行时间与任务超时</p>
+      </div>
+      <div class="head-actions">
+        <span id="connBadge" class="pill muted-pill">...</span>
+        <button id="reloadAllBtn" class="btn secondary" type="button" data-i18n="btn.refresh">刷新</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 1. CloudGameManager Connection -->
+    <section class="card">
+      <div class="card-head">
+        <h2 data-i18n="conn.title">CloudGameManager 连接配置</h2>
+        <button id="migrateLegacyBtn" class="btn secondary hidden" type="button" data-i18n="conn.migrate">迁移旧版 OK-WW 绑定</button>
+      </div>
+      <div class="grid-3">
+        <div class="field">
+          <label for="serverUrlInput" data-i18n="conn.serverUrl">CloudGameManager 地址</label>
+          <input id="serverUrlInput" type="text" placeholder="http://127.0.0.1:15080" />
+        </div>
+        <div class="field">
+          <label for="accessTokenInput" data-i18n="conn.accessToken">访问令牌 (Bearer Token)</label>
+          <input id="accessTokenInput" type="password" placeholder="留空表示保持当前令牌不变" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label for="publicUrlInput" data-i18n="conn.publicUrl">对外 HTTPS 反代地址</label>
+          <input id="publicUrlInput" type="text" placeholder="https://bot.example.com" />
+        </div>
+      </div>
+      <div class="actions-row">
+        <button id="saveConnBtn" class="btn primary" type="button" data-i18n="conn.save">保存连接配置</button>
+        <button id="testConnBtn" class="btn secondary" type="button" data-i18n="conn.test">测试连通性</button>
+        <span id="connMsg" class="muted inline-msg"></span>
+      </div>
+    </section>
+
+    <!-- 2. CloudGameManager Store / Catalog Install Dropdown -->
+    <section class="card">
+      <div class="card-head">
+        <h2 data-i18n="store.title">云游戏商店与安装管理</h2>
+        <span id="storeStatusBadge" class="pill muted-pill">-</span>
+      </div>
+      <p class="muted" data-i18n="store.desc">从 CloudGameManager 支持列表中下拉选择云游戏进行安装、更新或启停。</p>
+
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="field">
+          <label for="storeGameSelect" data-i18n="store.selectLabel">选择云游戏（商店列表）</label>
+          <select id="storeGameSelect"></select>
+        </div>
+        <div class="field">
+          <label for="storeBranchInput" data-i18n="store.branchLabel">安装分支（可选，留空使用默认）</label>
+          <input id="storeBranchInput" type="text" placeholder="默认分支" />
+        </div>
+      </div>
+
+      <div id="storeGameMeta" class="meta-box hidden">
+        <div class="meta-title-row">
+          <strong id="storeGameName">-</strong>
+          <span id="storeGameStatePill" class="pill">-</span>
+        </div>
+        <p id="storeGameDesc" class="muted" style="margin:6px 0 8px;"></p>
+        <div id="storeGameTags" class="tags"></div>
+      </div>
+
+      <div class="actions-row">
+        <button id="installGameBtn" class="btn primary" type="button" data-i18n="store.install">安装游戏</button>
+        <button id="updateGameBtn" class="btn secondary" type="button" data-i18n="store.update">更新游戏</button>
+        <button id="startGameBtn" class="btn secondary" type="button" data-i18n="store.start">启动</button>
+        <button id="stopGameBtn" class="btn secondary" type="button" data-i18n="store.stop">停止</button>
+        <button id="restartGameBtn" class="btn secondary" type="button" data-i18n="store.restart">重启</button>
+        <button id="uninstallGameBtn" class="btn danger" type="button" data-i18n="store.uninstall">卸载</button>
+      </div>
+
+      <div id="jobPanel" class="job-panel hidden">
+        <div class="meta-title-row">
+          <strong id="jobTitle">任务执行中...</strong>
+          <span id="jobProgressText" class="muted">0%</span>
+        </div>
+        <div class="progress-track"><div id="jobProgressBar" class="progress-bar" style="width:0%"></div></div>
+        <pre id="jobLogs" class="log-box"></pre>
+      </div>
+    </section>
+
+    <!-- 3. Per-Game Daily Schedule & Timeout Dropdown -->
+    <section class="card">
+      <div class="card-head">
+        <h2 data-i18n="sched.title">单游戏每日执行时间与超时配置</h2>
+        <span class="muted" style="font-size:12px;" data-i18n="sched.hotTip">保存后定时任务立即热更新生效</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="schedGameSelect" data-i18n="sched.selectGame">切换要配置的游戏</label>
+          <select id="schedGameSelect"></select>
+        </div>
+        <div class="field">
+          <label for="schedEnabledCheck" data-i18n="sched.enabledLabel">自动每日调度开关</label>
+          <label class="toggle-box">
+            <input id="schedEnabledCheck" type="checkbox" />
+            <span data-i18n="sched.enabledText">启用该游戏的每日自动队列执行</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="field">
+          <label for="schedTimeInput" data-i18n="sched.dailyTime">每日执行时间 (HH:MM)</label>
+          <input id="schedTimeInput" type="time" value="05:00" />
+        </div>
+        <div class="field">
+          <label for="schedTimeoutInput" data-i18n="sched.timeout">单任务超时时间（分钟）</label>
+          <input id="schedTimeoutInput" type="number" min="1" max="180" value="30" />
+        </div>
+        <div class="field">
+          <label for="schedTriggerInput" data-i18n="sched.trigger">快捷指令触发词（重载生效）</label>
+          <input id="schedTriggerInput" type="text" placeholder="okww" />
+        </div>
+      </div>
+
+      <div class="field" style="margin-top:10px;">
+        <label for="schedDefaultTasksInput" data-i18n="sched.defaultTasks">默认每日任务列表（英文逗号分隔）</label>
+        <input id="schedDefaultTasksInput" type="text" placeholder="DailyTask" />
+      </div>
+
+      <div class="actions-row">
+        <button id="saveSchedBtn" class="btn primary" type="button" data-i18n="sched.save">保存该游戏配置</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="table.game">游戏</th>
+              <th data-i18n="table.status">后端状态</th>
+              <th data-i18n="table.dailyTime">每日时间</th>
+              <th data-i18n="table.timeout">超时(分)</th>
+              <th data-i18n="table.trigger">触发词</th>
+              <th data-i18n="table.accounts">绑定账号/自动每日</th>
+            </tr>
+          </thead>
+          <tbody id="overviewTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

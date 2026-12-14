@@ -41,7 +41,7 @@ def _get_time_pair(key: str, default_hour: int, default_minute: int) -> tuple[in
     return default_hour, default_minute
 
 
-# ── 全局队列 ──
+# ── 全局队列 & CloudGameManager 统一后端 ──
 
 
 def get_cg_trigger() -> str:
@@ -49,7 +49,73 @@ def get_cg_trigger() -> str:
     return trigger or "cg"
 
 
-# ── SRA ──
+def get_cgm_server_url() -> str:
+    return str(cgconfig.get_config("CGMServerUrl").data).strip().rstrip("/")
+
+
+def get_cgm_access_token() -> str:
+    return str(cgconfig.get_config("CGMAccessToken").data).strip()
+
+
+def get_cgm_public_url() -> str:
+    primary = str(cgconfig.get_config("CGMPublicUrl").data).strip().rstrip("/")
+    if primary:
+        return primary
+    # Backward-compatible fallback if admin previously configured OKWWLoginUrl
+    return str(cgconfig.get_config("OKWWLoginUrl").data).strip().rstrip("/")
+
+
+def get_cgm_login_ttl() -> float:
+    return min(1800.0, _get_positive_float("CGMLoginTTL", 300.0, 60.0))
+
+
+def get_cgm_login_qr() -> bool:
+    return bool(cgconfig.get_config("CGMLoginQR").data)
+
+
+def get_cgm_group_login_require_confirm() -> bool:
+    return bool(cgconfig.get_config("CGMGroupLoginRequireConfirm").data)
+
+
+def get_cgm_config_ttl() -> float:
+    return min(3600.0, _get_positive_float("CGMConfigTTL", 600.0, 120.0))
+
+
+def get_cgm_poll_interval() -> float:
+    return _get_positive_float("CGMPollInterval", 5.0, 1.0)
+
+
+def get_cgm_request_timeout() -> float:
+    return _get_positive_float("CGMRequestTimeout", 30.0, 5.0)
+
+
+def is_cgm_enabled() -> bool:
+    return bool(get_cgm_server_url())
+
+
+def is_legacy_direct_adapters_enabled() -> bool:
+    return bool(cgconfig.get_config("EnableLegacyDirectAdapters").data)
+
+
+def is_legacy_sra_active() -> bool:
+    """Active when explicitly enabled, OR when CGM is unconfigured and SRAServerUrl is set."""
+    if is_legacy_direct_adapters_enabled():
+        return True
+    return (not is_cgm_enabled()) and bool(get_sra_server_url())
+
+
+def is_legacy_okww_active() -> bool:
+    """Active when explicitly enabled, OR when CGM is unconfigured and OKWWServerUrl is set.
+
+    When CGMServerUrl is configured and EnableLegacyDirectAdapters is False, legacy direct
+    OK-WW handlers yield to CloudGameManager's unified okww handler to avoid trigger collision.
+    """
+    if is_legacy_direct_adapters_enabled():
+        return True
+    return (not is_cgm_enabled()) and bool(get_okww_server_url())
+
+
+# ── [已废弃] 旧版直连 SRA ──
 
 
 def get_sra_server_url() -> str:
@@ -90,7 +156,7 @@ def get_sra_auto_daily_time() -> tuple[int, int]:
     return _get_time_pair("SRAAutoDailyTime", 6, 0)
 
 
-# ── OK-WW ──
+# ── [已废弃] 旧版直连 OK-WW ──
 
 
 def get_okww_server_url() -> str:

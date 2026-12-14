@@ -24,6 +24,24 @@ _CG_PUBLIC_ALIASES: dict[str, str] = {
     "状态": "queue",
     "queue": "queue",
     "status": "queue",
+    "游戏": "games",
+    "游戏列表": "games",
+    "games": "games",
+    "重新登录": "relogin",
+    "重登": "relogin",
+    "relogin": "relogin",
+    "登录": "login",
+    "绑定": "login",
+    "login": "login",
+    "任务配置": "config",
+    "配置网页": "config",
+    "配置": "config",
+    "config": "config",
+    "确认登录": "confirm",
+    "确认": "confirm",
+    "confirm": "confirm",
+    "运行": "run",
+    "run": "run",
     "取消排队": "cancel",
     "取消": "cancel",
     "cancel": "cancel",
@@ -100,24 +118,30 @@ def parse_cg_command(raw_text: str, trigger: str) -> tuple[bool, str, str]:
 
 def _format_cg_help(cmd: str) -> str:
     lines = [
-        f"🎮 CloudGameUID 云游戏统一助手（全局队列前缀：{cmd} / 云游戏）",
+        f"🎮 CloudGameUID 云游戏统一助手（全局总控前缀：{cmd} / 云游戏）",
+        f"• {cmd}游戏：查看 CloudGameManager 支持的云游戏及安装/调度状态",
+        f"• {cmd}登录 <游戏> [别名] / {cmd}重新登录 <游戏> [别名]：获取一次性安全网页登录链接（支持群聊与私聊）",
+        f"• {cmd}任务配置 [游戏] / {cmd}配置 [游戏]：获取个人专属每日任务网页配置链接",
+        f"• {cmd}运行 <游戏> [别名]：按个人配置提交至全局共享队列执行",
+        f"• {cmd}确认 <4位码>：群聊登录开启二次确认时用于提交确认码",
         f"• {cmd}队列 / {cmd}状态：查看当前正在运行的云游戏任务与共享等待队列",
         f"• {cmd}取消[序号/#ID]：取消自己（或主人指定）的排队任务",
         f"• {cmd}停止 / {cmd}强停：停止当前任务（Bot 主人可跨游戏强制中断任意任务）",
-        f"• [仅主人] {cmd}清空队列 / {cmd}强停全部：清空等待队列 / 强停当前并清空队列",
-        f"• [仅主人] {cmd}立即自动每日：将全部已接入云游戏的自动每日账号按序加入共享队列",
+        f"• [仅主人] {cmd}清空队列 / {cmd}强停全部 / {cmd}立即自动每日：全局队列与定时控制",
         "",
-        "📦 已接入云游戏模块（共享同一执行队列）：",
+        "📦 CloudGameManager 支持快捷指令（默认触发词，可在管理控制台修改）：",
+        "• okww（鸣潮） / m7a（星穹铁道） / okef（终末地） / oknte（异环） / bgi（原神 BetterGI）",
+        "  例：okww登录 / okww任务配置 / m7a登录 / bgi运行（发送 <触发词>帮助 查看完整说明）",
     ]
     adapters = GLOBAL_GAME_REGISTRY.all_adapters()
     if adapters:
+        lines.append("")
+        lines.append("📦 [已废弃] 旧版直连模块（建议迁移至 CloudGameManager）：")
         for adapter in adapters:
             trig = adapter.trigger_getter()
             lines.append(
-                f"• {adapter.display_name}（触发词：{trig}）：发送 {trig}帮助 查看完整指令 — {adapter.description}"
+                f"• [已废弃] {adapter.display_name}（触发词：{trig}）：发送 {trig}帮助 查看 — {adapter.description}"
             )
-    else:
-        lines.append("• 暂无已注册云游戏模块")
     lines.append("")
     lines.append("⚠️ 风险提示：游戏自动化存在违反服务条款与封禁风险；登录凭证存储于 Bot 部署者自建服务端，请仅在信任的私人 Bot 上使用。")
     return "\n".join(lines)
@@ -131,6 +155,12 @@ async def handle_cg_command(bot: Bot, ev: Event, action: str, rest: str) -> None
     if action == "help":
         await bot.send(_format_cg_help(cmd))
         return
+
+    with suppress(ImportError):
+        from ..cloudgameuid_manager import handle_cg_unified_action
+
+        if await handle_cg_unified_action(bot, ev, action, rest, cmd):
+            return
 
     if action == "queue":
         await bot.send(
@@ -236,6 +266,10 @@ async def cg_admin_dispatch(bot: Bot, ev: Event) -> None:
 async def _shutdown_cloudgame() -> None:
     logger.info("[CloudGameUID] 正在执行停机/重载清理...")
     await GLOBAL_COORDINATOR.shutdown()
+    with suppress(Exception):
+        from ..cloudgameuid_manager import shutdown_cgm
+
+        await shutdown_cgm()
     with suppress(Exception):
         from ..cloudgameuid_okww.login_web import OKWW_LOGIN_STORE
 
