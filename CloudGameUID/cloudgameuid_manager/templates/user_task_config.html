@@ -27,7 +27,7 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
       display: flex;
       justify-content: center;
-      padding: 16px 12px 60px;
+      padding: 16px 12px 104px;
     }
     .wrap { width: 100%; max-width: 760px; }
     .card {
@@ -108,15 +108,34 @@
       border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); font-size: 12px;
     }
     .sticky-bar {
-      position: sticky; bottom: 10px; display: flex; gap: 10px; flex-wrap: wrap;
-      background: rgba(22,30,46,.95); backdrop-filter: blur(8px);
-      border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
+      display: flex; justify-content: center;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+      background: rgba(14,19,28,.94); backdrop-filter: blur(10px);
+      border-top: 1px solid var(--border);
+    }
+    .sticky-bar-inner {
+      width: 100%; max-width: 760px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
     }
     .sticky-bar button { flex: 1 1 150px; padding: 11px 14px; font-size: 14px; }
+    .task-body-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 4px; }
+    .floating-toast {
+      position: fixed; top: 14px; right: 14px; z-index: 1000;
+      max-width: min(420px, calc(100vw - 28px));
+      padding: 10px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      background: var(--card); border: 1px solid var(--border);
+      box-shadow: 0 10px 28px rgba(0,0,0,.4);
+    }
+    .floating-toast.ok { border-color: rgba(34,197,94,.55); color: #86efac; }
+    .floating-toast.warn { border-color: rgba(245,158,11,.55); color: #fde68a; }
+    .floating-toast.err { border-color: rgba(239,68,68,.55); color: #fca5a5; }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .input-invalid { border-color: var(--danger) !important; }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
+  <div id="floatingToast" class="floating-toast hidden"></div>
   <div class="wrap">
     <div class="card">
       <div class="header">
@@ -131,7 +150,7 @@
 
     <div id="claimConflictCard" class="card hidden">
       <div class="banner err">
-        🚫 本群聊任务配置链接已被首个访问的浏览器锁定，禁止多端同时打开。如非本人操作，请返回 QQ 重新发送配置指令（旧链接将自动作废）。
+        🚫 本群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定，禁止多端同时打开。如非本人操作，请返回 QQ 重新发送配置指令（旧链接将自动作废）。
       </div>
     </div>
 
@@ -150,7 +169,13 @@
 
     <div id="editorWrap" class="hidden">
       <div class="card">
-        <h2>选择游戏与账号</h2>
+        <h2>
+          <span>选择游戏与账号</span>
+          <span class="header-actions">
+            <span id="dirtyBadge" class="badge warn hidden">有未保存修改</span>
+            <button id="saveBtnTop" type="button">💾 保存配置</button>
+          </span>
+        </h2>
         <div class="grid-2">
           <div>
             <label class="field-label" for="gameSelect">游戏</label>
@@ -185,8 +210,10 @@
       </div>
 
       <div class="sticky-bar">
-        <button id="saveBtn" type="button">💾 保存个人配置</button>
-        <button id="resetAllBtn" class="danger" type="button">↩️ 恢复当前账号默认</button>
+        <div class="sticky-bar-inner">
+          <button id="saveBtn" type="button">💾 保存个人配置</button>
+          <button id="resetAllBtn" class="danger" type="button">↩️ 恢复当前账号默认</button>
+        </div>
       </div>
     </div>
   </div>
@@ -204,11 +231,31 @@
     let draftTaskConfigs = {};
     let draftExtra = {};
     let expandedTasks = new Set();
+    let isDirty = false;
+    let isSaving = false;
+    let invalidJsonFields = new Set();
+    let toastTimer = null;
 
-    function setBanner(msg, type = '') {
+    function setDirty(dirty) {
+      isDirty = Boolean(dirty);
+      const badge = $('dirtyBadge');
+      if (badge) badge.classList.toggle('hidden', !isDirty);
+    }
+
+    function showToast(msg, type = '') {
+      const el = $('floatingToast');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'floating-toast' + (type ? ' ' + type : '');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+    }
+
+    function setBanner(msg, type = '', toast = false) {
       const el = $('statusBanner');
       el.className = 'banner' + (type ? ' ' + type : '');
       el.textContent = msg;
+      if (toast) showToast(msg, type);
     }
 
     function updateCountdown() {
@@ -319,6 +366,8 @@
       draftTasks = Array.isArray(acc.tasks) && acc.tasks.length ? [...acc.tasks] : [...(g.default_tasks || [])];
       draftTaskConfigs = JSON.parse(JSON.stringify(acc.task_configs || {}));
       draftExtra = JSON.parse(JSON.stringify(acc.extra_options || {}));
+      invalidJsonFields.clear();
+      setDirty(false);
     }
 
     async function loadSchema(refresh) {
@@ -370,6 +419,7 @@
         sel.onchange = () => {
           if (sel.value) draftExtra.workflow_name = sel.value;
           else delete draftExtra.workflow_name;
+          setDirty(true);
         };
         wrap.appendChild(lbl);
         wrap.appendChild(sel);
@@ -397,6 +447,7 @@
         sel.onchange = () => {
           if (sel.value) draftExtra.one_dragon_config = sel.value;
           else delete draftExtra.one_dragon_config;
+          setDirty(true);
         };
         wrap.appendChild(lbl);
         wrap.appendChild(sel);
@@ -427,6 +478,7 @@
         sel.onchange = () => {
           if (sel.value) draftExtra.plan_id = sel.value;
           else delete draftExtra.plan_id;
+          setDirty(true);
         };
         wrap.appendChild(lbl);
         wrap.appendChild(sel);
@@ -460,6 +512,7 @@
     function setFieldValue(taskId, key, val) {
       if (!draftTaskConfigs[taskId]) draftTaskConfigs[taskId] = {};
       draftTaskConfigs[taskId][key] = val;
+      setDirty(true);
     }
 
     function renderFieldControl(taskId, field) {
@@ -516,7 +569,14 @@
           opt.textContent = String(l);
           sel.appendChild(opt);
         });
-        sel.value = JSON.stringify(currentVal);
+        const serialized = JSON.stringify(currentVal);
+        sel.value = serialized;
+        if (sel.selectedIndex === -1 && currentVal !== undefined && currentVal !== null) {
+          const fallbackOpt = Array.from(sel.options).find((o) => {
+            try { return String(JSON.parse(o.value)) === String(currentVal); } catch (_) { return false; }
+          });
+          if (fallbackOpt) sel.value = fallbackOpt.value;
+        }
         sel.onchange = () => {
           try { setFieldValue(taskId, field.key, JSON.parse(sel.value)); } catch (_) {}
         };
@@ -560,10 +620,12 @@
         if (field.maximum !== undefined && field.maximum !== null) inp.max = String(field.maximum);
         inp.value = currentVal !== undefined && currentVal !== null ? String(currentVal) : '';
         inp.disabled = locked;
-        inp.onchange = () => {
+        const commitNum = () => {
           const parsed = kind === 'integer' ? parseInt(inp.value, 10) : parseFloat(inp.value);
           if (!Number.isNaN(parsed)) setFieldValue(taskId, field.key, parsed);
         };
+        inp.oninput = commitNum;
+        inp.onchange = commitNum;
         row.appendChild(inp);
         return row;
       }
@@ -574,10 +636,12 @@
         inp.placeholder = '多项请用英文逗号分隔';
         inp.value = Array.isArray(currentVal) ? currentVal.join(', ') : '';
         inp.disabled = locked;
-        inp.onchange = () => {
+        const commitList = () => {
           const arr = inp.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
           setFieldValue(taskId, field.key, arr);
         };
+        inp.oninput = commitList;
+        inp.onchange = commitList;
         row.appendChild(inp);
         return row;
       }
@@ -586,9 +650,21 @@
         const ta = document.createElement('textarea');
         ta.value = JSON.stringify(currentVal ?? {}, null, 2);
         ta.disabled = locked;
-        ta.onchange = () => {
-          try { setFieldValue(taskId, field.key, JSON.parse(ta.value)); } catch (_) {}
+        const fieldId = `${taskId}:${field.key}`;
+        const commitJson = () => {
+          try {
+            const parsed = JSON.parse(ta.value);
+            invalidJsonFields.delete(fieldId);
+            ta.classList.remove('input-invalid');
+            setFieldValue(taskId, field.key, parsed);
+          } catch (_) {
+            invalidJsonFields.add(fieldId);
+            ta.classList.add('input-invalid');
+            setDirty(true);
+          }
         };
+        ta.oninput = commitJson;
+        ta.onchange = commitJson;
         row.appendChild(ta);
         return row;
       }
@@ -597,7 +673,9 @@
       inp.type = 'text';
       inp.value = currentVal !== undefined && currentVal !== null ? String(currentVal) : '';
       inp.disabled = locked;
-      inp.onchange = () => setFieldValue(taskId, field.key, inp.value);
+      const commitText = () => setFieldValue(taskId, field.key, inp.value);
+      inp.oninput = commitText;
+      inp.onchange = commitText;
       row.appendChild(inp);
       return row;
     }
@@ -638,6 +716,7 @@
           } else {
             draftTasks = draftTasks.filter((t) => t !== task.id);
           }
+          setDirty(true);
           renderTaskList();
         };
         const titleBox = document.createElement('div');
@@ -661,6 +740,7 @@
           upBtn.onclick = () => {
             if (orderIdx > 0) {
               [draftTasks[orderIdx - 1], draftTasks[orderIdx]] = [draftTasks[orderIdx], draftTasks[orderIdx - 1]];
+              setDirty(true);
               renderTaskList();
             }
           };
@@ -670,6 +750,7 @@
           dnBtn.onclick = () => {
             if (orderIdx < draftTasks.length - 1) {
               [draftTasks[orderIdx + 1], draftTasks[orderIdx]] = [draftTasks[orderIdx], draftTasks[orderIdx + 1]];
+              setDirty(true);
               renderTaskList();
             }
           };
@@ -699,10 +780,15 @@
           const body = document.createElement('div');
           body.className = 'task-body';
           fields.forEach((f) => body.appendChild(renderFieldControl(task.id, f)));
+          const bodyActions = document.createElement('div');
+          bodyActions.className = 'task-body-actions';
+          const saveInlineBtn = document.createElement('button');
+          saveInlineBtn.type = 'button';
+          saveInlineBtn.textContent = '💾 保存配置';
+          saveInlineBtn.onclick = saveCurrentConfig;
           const resetTaskBtn = document.createElement('button');
           resetTaskBtn.type = 'button';
           resetTaskBtn.className = 'secondary';
-          resetTaskBtn.style.alignSelf = 'flex-start';
           resetTaskBtn.textContent = '恢复该任务默认项';
           resetTaskBtn.onclick = async () => {
             delete draftTaskConfigs[task.id];
@@ -711,13 +797,18 @@
               body: JSON.stringify({ game_id: currentGameId, account_tag: currentAccountTag, task_id: task.id }),
             });
             if (r.status === 200 && r.data.ok) {
-              setBanner(r.data.message, 'ok');
-              await loadState();
+              updateAccountInState(r.data.account);
+              syncDraftFromAccount();
+              renderExtraOptions();
+              renderTaskList();
+              setBanner(r.data.message, 'ok', true);
             } else {
-              setBanner(r.data.message || '重置失败', 'err');
+              setBanner(r.data.message || '重置失败', 'err', true);
             }
           };
-          body.appendChild(resetTaskBtn);
+          bodyActions.appendChild(saveInlineBtn);
+          bodyActions.appendChild(resetTaskBtn);
+          body.appendChild(bodyActions);
           item.appendChild(body);
         }
 
@@ -725,14 +816,37 @@
       });
     }
 
+    function updateAccountInState(accountObj) {
+      const g = getCurrentGame();
+      if (!g || !accountObj) return;
+      const idx = g.accounts.findIndex((a) => a.account_tag === accountObj.account_tag);
+      if (idx !== -1) g.accounts[idx] = accountObj;
+    }
+
+    $('autoDailyToggle').onchange = () => setDirty(true);
+
     $('gameSelect').onchange = async () => {
-      currentGameId = $('gameSelect').value;
+      const nextGame = $('gameSelect').value;
+      if (isDirty && nextGame !== currentGameId) {
+        if (!confirm('当前游戏有未保存的修改，切换游戏将放弃这些修改，是否继续？')) {
+          $('gameSelect').value = currentGameId;
+          return;
+        }
+      }
+      currentGameId = nextGame;
       expandedTasks.clear();
       await onGameChanged(false);
     };
 
     $('accountSelect').onchange = () => {
-      currentAccountTag = $('accountSelect').value;
+      const nextAcc = $('accountSelect').value;
+      if (isDirty && nextAcc !== currentAccountTag) {
+        if (!confirm('当前账号有未保存的修改，切换账号将放弃这些修改，是否继续？')) {
+          $('accountSelect').value = currentAccountTag;
+          return;
+        }
+      }
+      currentAccountTag = nextAcc;
       syncDraftFromAccount();
       renderExtraOptions();
       renderTaskList();
@@ -740,12 +854,26 @@
 
     $('refreshSchemaBtn').onclick = () => loadSchema(true);
 
-    $('saveBtn').onclick = async () => {
-      if (!draftTasks.length && !draftExtra.workflow_name && !draftExtra.plan_id) {
-        setBanner('请至少勾选一个每日任务（或选择一个工作流/计划）', 'warn');
+    async function saveCurrentConfig() {
+      if (isSaving) return;
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+      if (invalidJsonFields.size > 0) {
+        setBanner('存在格式无效的 JSON 配置项（红框标记），请修正后再保存。', 'err', true);
         return;
       }
+      if (!draftTasks.length && !draftExtra.workflow_name && !draftExtra.plan_id) {
+        setBanner('请至少勾选一个每日任务（或选择一个工作流/计划）', 'warn', true);
+        return;
+      }
+      isSaving = true;
       $('saveBtn').disabled = true;
+      $('saveBtn').textContent = '保存中...';
+      if ($('saveBtnTop')) {
+        $('saveBtnTop').disabled = true;
+        $('saveBtnTop').textContent = '保存中...';
+      }
       setBanner('正在保存个人每日任务配置...');
       const { status, data } = await apiFetch('/account', {
         method: 'PUT',
@@ -758,18 +886,24 @@
           extra_options: draftExtra,
         }),
       });
+      isSaving = false;
       $('saveBtn').disabled = false;
-      if (status === 200 && data.ok) {
-        setBanner(data.message || '配置已保存！', 'ok');
-        const g = getCurrentGame();
-        if (g && data.account) {
-          const idx = g.accounts.findIndex((a) => a.account_tag === data.account.account_tag);
-          if (idx !== -1) g.accounts[idx] = data.account;
-        }
-      } else {
-        setBanner(data.message || '保存失败', 'err');
+      $('saveBtn').textContent = '💾 保存个人配置';
+      if ($('saveBtnTop')) {
+        $('saveBtnTop').disabled = false;
+        $('saveBtnTop').textContent = '💾 保存配置';
       }
-    };
+      if (status === 200 && data.ok) {
+        updateAccountInState(data.account);
+        setDirty(false);
+        setBanner(data.message || '配置已保存！', 'ok', true);
+      } else {
+        setBanner(data.message || '保存失败', 'err', true);
+      }
+    }
+
+    $('saveBtn').onclick = saveCurrentConfig;
+    if ($('saveBtnTop')) $('saveBtnTop').onclick = saveCurrentConfig;
 
     $('resetAllBtn').onclick = async () => {
       if (!confirm('确认将当前账号的任务列表与详细参数全部恢复为默认吗？')) return;
@@ -778,10 +912,13 @@
         body: JSON.stringify({ game_id: currentGameId, account_tag: currentAccountTag }),
       });
       if (status === 200 && data.ok) {
-        setBanner(data.message || '已恢复默认', 'ok');
-        await loadState();
+        updateAccountInState(data.account);
+        syncDraftFromAccount();
+        renderExtraOptions();
+        renderTaskList();
+        setBanner(data.message || '已恢复默认', 'ok', true);
       } else {
-        setBanner(data.message || '恢复默认失败', 'err');
+        setBanner(data.message || '恢复默认失败', 'err', true);
       }
     };
 

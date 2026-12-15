@@ -200,14 +200,12 @@ class CGMAdminController:
         return True, msg, result
 
 
-_ADMIN_REGISTERED = False
+_ADMIN_ROUTES_REGISTERED = False
 
 
 def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
     """Register the GsCore Hub embedded admin page and admin-only PluginAPI endpoints."""
-    global _ADMIN_REGISTERED
-    if _ADMIN_REGISTERED:
-        return True
+    global _ADMIN_ROUTES_REGISTERED
 
     try:
         from fastapi import Depends
@@ -222,6 +220,7 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
         logger.debug(f"[CloudGameManager] 未检测到 gsuid_core webconsole 插件页支持，跳过注册: {exc}")
         return False
 
+    # Always re-register the plugin page (idempotent/overwrite-safe for GsCore hot-reload)
     static_dir = Path(__file__).resolve().parents[1] / "web" / "admin"
     if static_dir.is_dir() and (static_dir / "index.html").is_file():
         register_plugin_page(
@@ -248,6 +247,9 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
             },
             icon="gamepad-2",
         )
+
+    if _ADMIN_ROUTES_REGISTERED:
+        return True
 
     api = PluginAPI(plugin="CloudGameUID", prefix="/api/cloudgameuid", auth=True)
     admin_dep = Depends(require_admin)
@@ -362,5 +364,5 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
         ok, msg, data = controller.migrate_legacy_okww()
         return api_ok(data, msg) if ok else api_fail(msg)
 
-    _ADMIN_REGISTERED = True
+    _ADMIN_ROUTES_REGISTERED = True
     return True

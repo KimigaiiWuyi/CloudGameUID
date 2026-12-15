@@ -7,6 +7,9 @@
   let overview = null;
   let activeJobTimer = null;
   let toastTimer = null;
+  let activeSchedGameId = '';
+  let schedDirty = false;
+  let schedSaving = false;
 
   function t(key, vars) {
     if (window.GsHubPlugin && typeof window.GsHubPlugin.t === 'function') {
@@ -174,9 +177,32 @@
     }
   }
 
+  function setSchedDirty(dirty) {
+    schedDirty = Boolean(dirty);
+    const badge = $('schedDirtyBadge');
+    if (badge) badge.classList.toggle('hidden', !schedDirty);
+  }
+
+  function setSchedMsg(msg, kind) {
+    const el = $('schedMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = 'muted inline-msg' + (kind ? ' ' + kind : '');
+  }
+
+  function setSchedSaving(saving) {
+    schedSaving = Boolean(saving);
+    const label = saving ? t('sched.saving') : t('sched.save');
+    [$('saveSchedBtn'), $('saveSchedBtnTop')].forEach((btn) => {
+      if (!btn) return;
+      btn.disabled = schedSaving;
+      btn.textContent = label;
+    });
+  }
+
   function renderScheduleDropdown() {
     const sel = $('schedGameSelect');
-    const prev = sel.value;
+    const prev = activeSchedGameId || sel.value;
     sel.innerHTML = '';
     const schedules = (overview && overview.schedules) || [];
     schedules.forEach((s) => {
@@ -190,18 +216,29 @@
     if (prev && schedules.some((s) => s.game_id === prev)) {
       sel.value = prev;
     }
-    onSchedGameSelected();
+    onSchedGameSelected(true);
   }
 
-  function onSchedGameSelected() {
-    const gid = $('schedGameSelect').value;
-    const sched = getScheduleItem(gid);
+  function onSchedGameSelected(forceReload) {
+    const sel = $('schedGameSelect');
+    const nextGid = sel.value;
+    if (!forceReload && schedDirty && activeSchedGameId && nextGid !== activeSchedGameId) {
+      if (!confirm(t('sched.confirmDiscard'))) {
+        sel.value = activeSchedGameId;
+        return;
+      }
+    }
+    activeSchedGameId = nextGid;
+    const sched = getScheduleItem(nextGid);
     if (!sched) return;
     $('schedEnabledCheck').checked = Boolean(sched.auto_daily_enabled);
     $('schedTimeInput').value = sched.auto_daily_time || '05:00';
     $('schedTimeoutInput').value = String(sched.task_timeout_minutes || 30);
-    $('schedTriggerInput').value = sched.trigger || gid;
+    $('schedTriggerInput').value = sched.trigger || nextGid;
     $('schedDefaultTasksInput').value = Array.isArray(sched.default_tasks) ? sched.default_tasks.join(', ') : '';
+    setSchedDirty(false);
+    setSchedMsg('', '');
+    renderOverviewTable();
   }
 
   function renderOverviewTable() {
@@ -214,6 +251,13 @@
       const st = statusLabelForGame(cat);
       const b = stats[s.game_id] || { users: 0, accounts: 0, auto_daily: 0 };
       const tr = document.createElement('tr');
+      tr.className = 'clickable-row' + (s.game_id === activeSchedGameId ? ' active-row' : '');
+      tr.onclick = () => {
+        if ($('schedGameSelect').value !== s.game_id) {
+          $('schedGameSelect').value = s.game_id;
+          onSchedGameSelected(false);
+        }
+      };
 
       const tdGame = document.createElement('td');
       tdGame.textContent = `${s.display_name} (${s.game_id})`;
@@ -318,7 +362,20 @@
   function bindEvents() {
     $('reloadAllBtn').onclick = refreshOverview;
     $('storeGameSelect').onchange = onStoreGameSelected;
-    $('schedGameSelect').onchange = onSchedGameSelected;
+    $('schedGameSelect').onchange = () => onSchedGameSelected(false);
+
+    ['schedEnabledCheck', 'schedTimeInput', 'schedTimeoutInput', 'schedTriggerInput', 'schedDefaultTasksInput'].forEach(
+      (id) => {
+        const el = $(id);
+        if (!el) return;
+        const markDirty = () => {
+          setSchedDirty(true);
+          setSchedMsg('', '');
+        };
+        el.addEventListener('input', markDirty);
+        el.addEventListener('change', markDirty);
+      }
+    );
 
     $('saveConnBtn').onclick = async () => {
       try {
@@ -367,31 +424,75 @@
     $('restartGameBtn').onclick = () => runGameAction('restart');
     $('uninstallGameBtn').onclick = () => runGameAction('uninstall');
 
-    $('saveSchedBtn').onclick = async () => {
+    async function saveSchedule() {
+      if (schedSaving) return;
       const gid = $('schedGameSelect').value;
       if (!gid) return;
+
+      const rawTime = $('schedTimeInput').value.trim();
+      const rawTimeout = $('schedTimeoutInput').value.trim();
+      const timeoutVal = Number(rawTimeout);
+      const triggerVal = $('schedTriggerInput').value.trim();
+      const tasks = $('schedDefaultTasksInput').value
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      if (!/^\d{1,2}:\d{2}$/.test(rawTime)) {
+        const errText = t('sched.invalidTime');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
+      if (!rawTimeout || !Number.isInteger(timeoutVal) || timeoutVal < 1 || timeoutVal > 180) {
+        const errText = t('sched.invalidTimeout');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
+      if (!triggerVal) {
+        const errText = t('sched.invalidTrigger');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
+      if (!tasks.length) {
+        const errText = t('sched.invalidTasks');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
+
+      setSchedSaving(true);
+      setSchedMsg(t('sched.saving'), '');
       try {
-        const tasks = $('schedDefaultTasksInput').value
-          .split(/[,，]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
         await api(`/schedules/${encodeURIComponent(gid)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             auto_daily_enabled: $('schedEnabledCheck').checked,
-            auto_daily_time: $('schedTimeInput').value.trim(),
-            task_timeout_minutes: parseInt($('schedTimeoutInput').value, 10),
-            trigger: $('schedTriggerInput').value.trim(),
+            auto_daily_time: rawTime,
+            task_timeout_minutes: timeoutVal,
+            trigger: triggerVal,
             default_tasks: tasks,
           }),
         });
-        showToast(t('sched.saved', { game: gid }), false);
+        setSchedDirty(false);
+        const okText = t('sched.saved', { game: gid });
+        showToast(okText, false);
         await refreshOverview();
+        setSchedMsg(okText, 'ok');
       } catch (err) {
-        showToast(err.message || 'Save schedule failed', true);
+        const errText = err.message || 'Save schedule failed';
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+      } finally {
+        setSchedSaving(false);
       }
-    };
+    }
+
+    $('saveSchedBtn').onclick = saveSchedule;
+    if ($('saveSchedBtnTop')) $('saveSchedBtnTop').onclick = saveSchedule;
   }
 
   window.GsHubPlugin.ready.then(() => {

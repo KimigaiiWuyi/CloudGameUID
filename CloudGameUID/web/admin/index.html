@@ -99,8 +99,14 @@
     <!-- 3. Per-Game Daily Schedule & Timeout Dropdown -->
     <section class="card">
       <div class="card-head">
-        <h2 data-i18n="sched.title">单游戏每日执行时间与超时配置</h2>
-        <span class="muted" style="font-size:12px;" data-i18n="sched.hotTip">保存后定时任务立即热更新生效</span>
+        <div>
+          <h2 data-i18n="sched.title">单游戏每日执行时间与超时配置</h2>
+          <span class="muted" style="font-size:12px;" data-i18n="sched.hotTip">保存后定时任务立即热更新生效</span>
+        </div>
+        <div class="head-actions">
+          <span id="schedDirtyBadge" class="pill warn hidden" data-i18n="sched.unsaved">有未保存修改</span>
+          <button id="saveSchedBtnTop" class="btn primary" type="button" data-i18n="sched.save">保存该游戏配置</button>
+        </div>
       </div>
 
       <div class="grid-2">
@@ -139,6 +145,7 @@
 
       <div class="actions-row">
         <button id="saveSchedBtn" class="btn primary" type="button" data-i18n="sched.save">保存该游戏配置</button>
+        <span id="schedMsg" class="muted inline-msg"></span>
       </div>
 
       <div class="table-wrap">

@@ -499,12 +499,21 @@ class CloudGameManagerClient:
             require_success=False,
         )
 
-    async def login_open(self, game_id: str, *, force: bool = False) -> dict[str, Any]:
+    async def login_open(
+        self,
+        game_id: str,
+        *,
+        force: bool = False,
+        account_tag: str = "",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"force": bool(force)}
+        if account_tag:
+            body["account_tag"] = account_tag
         return await self.game_json(
             game_id,
             "POST",
             "/api/cloudgame/login/open",
-            json_body={"force": bool(force)},
+            json_body=body,
             require_success=False,
         )
 
@@ -598,15 +607,16 @@ class CloudGameManagerClient:
             require_success=False,
         )
 
-    async def login_qrcode_start(self, game_id: str) -> dict[str, Any]:
+    async def login_qrcode_start(self, game_id: str, *, account_tag: str = "") -> dict[str, Any]:
         # m7a & bgi expose POST /api/cloudgame/login/qrcode/start;
         # okef & oknte expose GET /api/cloudgame/login/qrcode?refresh=false
+        body: dict[str, Any] = {"account_tag": account_tag} if account_tag else {}
         try:
             return await self.game_json(
                 game_id,
                 "POST",
                 "/api/cloudgame/login/qrcode/start",
-                json_body={},
+                json_body=body,
                 require_success=False,
             )
         except CGMClientError as err:
@@ -620,13 +630,14 @@ class CloudGameManagerClient:
             require_success=False,
         )
 
-    async def login_qrcode_refresh(self, game_id: str) -> dict[str, Any]:
+    async def login_qrcode_refresh(self, game_id: str, *, account_tag: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {"account_tag": account_tag} if account_tag else {}
         try:
             return await self.game_json(
                 game_id,
                 "POST",
                 "/api/cloudgame/login/qrcode/refresh",
-                json_body={},
+                json_body=body,
                 require_success=False,
             )
         except CGMClientError as err:

@@ -472,7 +472,7 @@ async def build_login_link_message(
         f"⏰ 有效期 {ttl_min} 分钟，登录完成后立即失效。",
     ]
     if is_group:
-        lines.append("🛡️ 群聊安全保护：打开后将锁定首个访问浏览器并需输入本人 QQ 号校验，他人误点不会泄露你的账号信息。")
+        lines.append("🛡️ 群聊安全保护：请打开后输入本人 QQ 号完成身份校验，校验通过后将锁定当前浏览器会话，防止他人误点或链接预览误锁。")
         if require_chat_confirm:
             lines.append(f"🔑 网页登录完成后，请在群聊发送「{cmd_prefix}确认 <4位确认码>」完成最终绑定。")
     lines.append("⚠️ 风险提示：云游戏自动化存在封禁风险，登录态保存于自建服务端，请仅在信任的私人 Bot 使用。")
@@ -530,7 +530,7 @@ def build_config_link_message(
         f"⏰ 链接 {ttl_min} 分钟内有效，仅可修改你本人的账号任务配置（不含任何账号凭证）。",
     ]
     if is_group:
-        lines.append("🛡️ 群聊安全保护：打开后将锁定首个访问浏览器并需输入本人 QQ 号确认身份。")
+        lines.append("🛡️ 群聊安全保护：请打开后输入本人 QQ 号完成身份校验，校验通过后将锁定当前浏览器会话，防止他人误点或链接预览误锁。")
     text = "\n".join(lines)
     if is_group and MessageSegment is not None:
         return [MessageSegment.at(str(user_id)), MessageSegment.text(f"\n{text}")]
@@ -566,27 +566,21 @@ class UnifiedLoginWebController:
         self._max_verify_failures = max(1, int(max_verify_failures))
         self._max_qq_failures = max(1, int(max_qq_failures))
 
-    def _claim_or_check_cookie(
+    def _check_claim_cookie(
         self,
         session: UnifiedLoginSession,
         cookie_val: str | None,
         *,
-        allow_initial_claim: bool = False,
-    ) -> tuple[bool, str | None]:
-        """Enforce first-visit browser claim cookie on group-originated login sessions."""
+        require_claimed: bool = False,
+    ) -> bool:
+        """Check browser claim cookie on group-originated login sessions without mutating state."""
         if not session.source_is_group:
-            return True, None
+            return True
         incoming = str(cookie_val or "").strip()
         with self.store._lock:
             if not session.claim_id:
-                if not allow_initial_claim:
-                    return False, None
-                new_claim = secrets.token_urlsafe(18)
-                session.claim_id = new_claim
-                return True, new_claim
-            if incoming and hmac.compare_digest(session.claim_id, incoming):
-                return True, None
-            return False, None
+                return not require_claimed
+            return bool(incoming and hmac.compare_digest(session.claim_id, incoming))
 
     def _require_ready_session(
         self,
@@ -598,17 +592,31 @@ class UnifiedLoginWebController:
         session = self.store.get(auth_token)
         if session is None:
             return None, (404, {"ok": False, "expired": True, "message": "登录链接已失效或已完成"})
-        claimed, _ = self._claim_or_check_cookie(session, cookie_val, allow_initial_claim=False)
-        if not claimed:
-            return None, (
-                403,
-                {
-                    "ok": False,
-                    "claim_conflict": True,
-                    "message": "该群聊登录链接已被其他浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
-                },
-            )
-        if require_qq_verified and not session.qq_verified:
+        if session.source_is_group:
+            incoming = str(cookie_val or "").strip()
+            with self.store._lock:
+                has_claim = bool(session.claim_id)
+                claim_matches = has_claim and bool(incoming) and hmac.compare_digest(session.claim_id, incoming)
+                qq_ok = session.qq_verified
+            if has_claim and not claim_matches:
+                return None, (
+                    403,
+                    {
+                        "ok": False,
+                        "claim_conflict": True,
+                        "message": "该群聊登录链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
+                    },
+                )
+            if require_qq_verified and (not qq_ok or not has_claim):
+                return None, (
+                    403,
+                    {
+                        "ok": False,
+                        "need_qq_verify": True,
+                        "message": "请先输入发起登录的本人 QQ 号完成身份确认。",
+                    },
+                )
+        elif require_qq_verified and not session.qq_verified:
             return None, (
                 403,
                 {
@@ -623,39 +631,61 @@ class UnifiedLoginWebController:
         session = self.store.get(auth_token)
         if session is None:
             return 404, render_expired_html("登录链接已失效"), None
-        claimed, new_claim = self._claim_or_check_cookie(session, cookie_val, allow_initial_claim=True)
-        if not claimed:
+        # Never mint/bind claim_id on GET (prevents QQ link preview crawlers / in-app WebView prefetch lockout)
+        if not self._check_claim_cookie(session, cookie_val, require_claimed=False):
             return 403, render_unified_login_html(session, claim_conflict=True), None
-        return 200, render_unified_login_html(session, claim_conflict=False), new_claim
+        return 200, render_unified_login_html(session, claim_conflict=False), None
 
     def verify_qq(
         self,
         auth_token: str,
         qq_input: str,
         cookie_val: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
+    ) -> tuple[int, dict[str, Any], str | None]:
         session, err = self._require_ready_session(auth_token, cookie_val, require_qq_verified=False)
         if err is not None or session is None:
-            return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+            code, payload = err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+            return code, payload, None
         candidate = str(qq_input or "").strip()
         if not candidate:
-            return 400, {"ok": False, "message": "请输入您的 QQ 号"}
+            return 400, {"ok": False, "message": "请输入您的 QQ 号"}, None
         if hmac.compare_digest(candidate, session.user_id):
+            new_claim: str | None = None
             with self.store._lock:
+                # Re-check claim inside lock to prevent concurrent double-claim race
+                if session.source_is_group and session.claim_id:
+                    incoming = str(cookie_val or "").strip()
+                    if not incoming or not hmac.compare_digest(session.claim_id, incoming):
+                        return (
+                            403,
+                            {
+                                "ok": False,
+                                "claim_conflict": True,
+                                "message": "该群聊登录链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
+                            },
+                            None,
+                        )
                 session.qq_verified = True
-            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，请继续完成云游戏登录。"}
+                if session.source_is_group and not session.claim_id:
+                    new_claim = secrets.token_urlsafe(18)
+                    session.claim_id = new_claim
+            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，请继续完成云游戏登录。"}, new_claim
 
         with self.store._lock:
             session.qq_fail_count += 1
             exceeded = session.qq_fail_count >= self._max_qq_failures
         if exceeded:
             self.store.revoke(auth_token)
-            return 429, {
-                "ok": False,
-                "expired": True,
-                "message": "QQ 号校验连续失败过多，本次登录链接已作废，请返回 QQ 重新获取。",
-            }
-        return 403, {"ok": False, "message": "QQ 号与本次登录发起人不匹配，请确认后重试。"}
+            return (
+                429,
+                {
+                    "ok": False,
+                    "expired": True,
+                    "message": "QQ 号校验连续失败过多，本次登录链接已作废，请返回 QQ 重新获取。",
+                },
+                None,
+            )
+        return 403, {"ok": False, "message": "QQ 号与本次登录发起人不匹配，请确认后重试。"}, None
 
     def _check_sms_rate_limit(self, session: UnifiedLoginSession) -> tuple[int, dict[str, Any]] | None:
         now = time.monotonic()
@@ -833,7 +863,11 @@ class UnifiedLoginWebController:
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
         try:
-            resp = await session.client.login_open(session.game_id, force=force)
+            resp = await session.client.login_open(
+                session.game_id,
+                force=force,
+                account_tag=session.account_tag,
+            )
         except CGMMaintenanceError as exc:
             session.maintenance_detail = exc.detail
             return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": exc.detail}
@@ -957,9 +991,9 @@ class UnifiedLoginWebController:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
         try:
             resp = (
-                await session.client.login_qrcode_refresh(session.game_id)
+                await session.client.login_qrcode_refresh(session.game_id, account_tag=session.account_tag)
                 if refresh
-                else await session.client.login_qrcode_start(session.game_id)
+                else await session.client.login_qrcode_start(session.game_id, account_tag=session.account_tag)
             )
         except CGMClientError as exc:
             return 502, {"ok": False, "logged_in": False, "message": exc.message}
@@ -1197,26 +1231,20 @@ class UserTaskConfigWebController:
         self.auto_daily_sync = auto_daily_sync
         self._max_qq_failures = max(1, int(max_qq_failures))
 
-    def _claim_or_check_cookie(
+    def _check_claim_cookie(
         self,
         session: UserTaskConfigSession,
         cookie_val: str | None,
         *,
-        allow_initial_claim: bool = False,
-    ) -> tuple[bool, str | None]:
+        require_claimed: bool = False,
+    ) -> bool:
         if not session.source_is_group:
-            return True, None
+            return True
         incoming = str(cookie_val or "").strip()
         with self.store._lock:
             if not session.claim_id:
-                if not allow_initial_claim:
-                    return False, None
-                new_claim = secrets.token_urlsafe(18)
-                session.claim_id = new_claim
-                return True, new_claim
-            if incoming and hmac.compare_digest(session.claim_id, incoming):
-                return True, None
-            return False, None
+                return not require_claimed
+            return bool(incoming and hmac.compare_digest(session.claim_id, incoming))
 
     def _require_ready_session(
         self,
@@ -1228,17 +1256,31 @@ class UserTaskConfigWebController:
         sess = self.store.get(token)
         if sess is None:
             return None, (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
-        claimed, _ = self._claim_or_check_cookie(sess, cookie_val, allow_initial_claim=False)
-        if not claimed:
-            return None, (
-                403,
-                {
-                    "ok": False,
-                    "claim_conflict": True,
-                    "message": "该群聊任务配置链接已被首个访问的浏览器锁定。如非本人操作，请返回 QQ 重新获取。",
-                },
-            )
-        if require_qq_verified and not sess.qq_verified:
+        if sess.source_is_group:
+            incoming = str(cookie_val or "").strip()
+            with self.store._lock:
+                has_claim = bool(sess.claim_id)
+                claim_matches = has_claim and bool(incoming) and hmac.compare_digest(sess.claim_id, incoming)
+                qq_ok = sess.qq_verified
+            if has_claim and not claim_matches:
+                return None, (
+                    403,
+                    {
+                        "ok": False,
+                        "claim_conflict": True,
+                        "message": "该群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
+                    },
+                )
+            if require_qq_verified and (not qq_ok or not has_claim):
+                return None, (
+                    403,
+                    {
+                        "ok": False,
+                        "need_qq_verify": True,
+                        "message": "请先输入本人 QQ 号完成身份确认。",
+                    },
+                )
+        elif require_qq_verified and not sess.qq_verified:
             return None, (
                 403,
                 {
@@ -1253,39 +1295,60 @@ class UserTaskConfigWebController:
         sess = self.store.get(token)
         if sess is None:
             return 404, render_expired_html("任务配置链接已失效"), None
-        claimed, new_claim = self._claim_or_check_cookie(sess, cookie_val, allow_initial_claim=True)
-        if not claimed:
+        # Never mint/bind claim_id on GET (prevents QQ link preview crawlers / in-app WebView prefetch lockout)
+        if not self._check_claim_cookie(sess, cookie_val, require_claimed=False):
             return 403, render_user_config_html(sess, claim_conflict=True), None
-        return 200, render_user_config_html(sess, claim_conflict=False), new_claim
+        return 200, render_user_config_html(sess, claim_conflict=False), None
 
     def verify_qq(
         self,
         token: str,
         qq_input: str,
         cookie_val: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
+    ) -> tuple[int, dict[str, Any], str | None]:
         sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=False)
         if err is not None or sess is None:
-            return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效"})
+            code, payload = err or (404, {"ok": False, "expired": True, "message": "配置链接已失效"})
+            return code, payload, None
         candidate = str(qq_input or "").strip()
         if not candidate:
-            return 400, {"ok": False, "message": "请输入您的 QQ 号"}
+            return 400, {"ok": False, "message": "请输入您的 QQ 号"}, None
         if hmac.compare_digest(candidate, sess.user_id):
+            new_claim: str | None = None
             with self.store._lock:
+                if sess.source_is_group and sess.claim_id:
+                    incoming = str(cookie_val or "").strip()
+                    if not incoming or not hmac.compare_digest(sess.claim_id, incoming):
+                        return (
+                            403,
+                            {
+                                "ok": False,
+                                "claim_conflict": True,
+                                "message": "该群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
+                            },
+                            None,
+                        )
                 sess.qq_verified = True
-            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，正在加载你的任务配置..."}
+                if sess.source_is_group and not sess.claim_id:
+                    new_claim = secrets.token_urlsafe(18)
+                    sess.claim_id = new_claim
+            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，正在加载你的任务配置..."}, new_claim
 
         with self.store._lock:
             sess.qq_fail_count += 1
             exceeded = sess.qq_fail_count >= self._max_qq_failures
         if exceeded:
             self.store.revoke(token)
-            return 429, {
-                "ok": False,
-                "expired": True,
-                "message": "QQ 号校验连续失败过多，本次配置链接已作废，请返回 QQ 重新获取。",
-            }
-        return 403, {"ok": False, "message": "QQ 号与本链接所属用户不匹配，请确认后重试。"}
+            return (
+                429,
+                {
+                    "ok": False,
+                    "expired": True,
+                    "message": "QQ 号校验连续失败过多，本次配置链接已作废，请返回 QQ 重新获取。",
+                },
+                None,
+            )
+        return 403, {"ok": False, "message": "QQ 号与本链接所属用户不匹配，请确认后重试。"}, None
 
     async def get_state(self, token: str, *, cookie_val: str | None = None) -> tuple[int, dict[str, Any]]:
         sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=True)
@@ -1520,8 +1583,18 @@ def register_cgm_user_routes(
 
     @target_app.get(f"{prefix}/login/{{auth_token}}")
     async def _cgm_login_page(auth_token: str, request: Request) -> HTMLResponse:
-        status, html_text, new_claim = login_controller.get_page(auth_token, _login_cookie(request))
-        resp = HTMLResponse(html_text, status_code=status)
+        status, html_text, _ = login_controller.get_page(auth_token, _login_cookie(request))
+        return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
+
+    @target_app.post(f"{prefix}/api/login/{{auth_token}}/verify-qq")
+    async def _cgm_login_verify_qq(auth_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data, new_claim = login_controller.verify_qq(
+            auth_token,
+            str(body.get("qq") or ""),
+            _login_cookie(request),
+        )
+        resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
         if new_claim:
             resp.set_cookie(
                 LOGIN_CLAIM_COOKIE,
@@ -1532,12 +1605,6 @@ def register_cgm_user_routes(
                 secure=_is_https_request(request),
             )
         return resp
-
-    @target_app.post(f"{prefix}/api/login/{{auth_token}}/verify-qq")
-    async def _cgm_login_verify_qq(auth_token: str, request: Request) -> JSONResponse:
-        body = await _read_dict(request)
-        status, data = login_controller.verify_qq(auth_token, str(body.get("qq") or ""), _login_cookie(request))
-        return JSONResponse(data, status_code=status)
 
     @target_app.get(f"{prefix}/api/login/{{auth_token}}/status")
     async def _cgm_login_status(auth_token: str, request: Request, manual: str = "") -> JSONResponse:
@@ -1655,8 +1722,18 @@ def register_cgm_user_routes(
 
     @target_app.get(f"{prefix}/config/{{config_token}}")
     async def _cgm_user_config_page(config_token: str, request: Request) -> HTMLResponse:
-        status, html_text, new_claim = config_controller.get_page(config_token, _config_cookie(request))
-        resp = HTMLResponse(html_text, status_code=status)
+        status, html_text, _ = config_controller.get_page(config_token, _config_cookie(request))
+        return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
+
+    @target_app.post(f"{prefix}/api/config/{{config_token}}/verify-qq")
+    async def _cgm_user_config_verify_qq(config_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data, new_claim = config_controller.verify_qq(
+            config_token,
+            str(body.get("qq") or ""),
+            _config_cookie(request),
+        )
+        resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
         if new_claim:
             resp.set_cookie(
                 CONFIG_CLAIM_COOKIE,
@@ -1667,16 +1744,6 @@ def register_cgm_user_routes(
                 secure=_is_https_request(request),
             )
         return resp
-
-    @target_app.post(f"{prefix}/api/config/{{config_token}}/verify-qq")
-    async def _cgm_user_config_verify_qq(config_token: str, request: Request) -> JSONResponse:
-        body = await _read_dict(request)
-        status, data = config_controller.verify_qq(
-            config_token,
-            str(body.get("qq") or ""),
-            _config_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
 
     @target_app.get(f"{prefix}/api/config/{{config_token}}/state")
     async def _cgm_user_config_state(config_token: str, request: Request) -> JSONResponse:

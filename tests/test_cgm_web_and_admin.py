@@ -121,28 +121,48 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             require_chat_confirm=False,
         )
 
-        # First visit acquires claim cookie
-        status, html_text, claim1 = ctrl.get_page(sess.token, None)
-        self.assertEqual(status, 200)
-        self.assertIsNotNone(claim1)
-        self.assertIn("12***89", html_text)
+        # Multiple crawler/preview GETs MUST NOT claim or lock the group session!
+        for _ in range(3):
+            status_crawler, html_crawler, claim_crawler = ctrl.get_page(sess.token, None)
+            self.assertEqual(status_crawler, 200)
+            self.assertIsNone(claim_crawler)
+            self.assertEqual(sess.claim_id, "")
+            self.assertIn("12***89", html_crawler)
 
-        # Second browser without cookie gets 403 claim_conflict
-        status2, _, claim2 = ctrl.get_page(sess.token, None)
-        self.assertEqual(status2, 403)
-        self.assertIsNone(claim2)
-
-        # API blocked before QQ verification
-        st_pre, body_pre = await ctrl.get_status(sess.token, cookie_val=claim1)
+        # API blocked before QQ verification (even without claim cookie yet)
+        st_pre, body_pre = await ctrl.get_status(sess.token, cookie_val=None)
         self.assertEqual(st_pre, 403)
         self.assertTrue(body_pre.get("need_qq_verify"))
 
-        # Wrong QQ fails; right QQ unlocks
-        st_bad, _ = ctrl.verify_qq(sess.token, "999999999", cookie_val=claim1)
+        # Wrong QQ fails and still does not claim session
+        st_bad, _, claim_bad = ctrl.verify_qq(sess.token, "999999999", cookie_val=None)
         self.assertEqual(st_bad, 403)
-        st_ok, body_ok = ctrl.verify_qq(sess.token, "123456789", cookie_val=claim1)
+        self.assertIsNone(claim_bad)
+        self.assertEqual(sess.claim_id, "")
+
+        # Right QQ unlocks AND mints browser claim cookie
+        st_ok, body_ok, claim1 = ctrl.verify_qq(sess.token, "123456789", cookie_val=None)
         self.assertEqual(st_ok, 200)
         self.assertTrue(body_ok.get("qq_verified"))
+        self.assertIsNotNone(claim1)
+        self.assertEqual(sess.claim_id, claim1)
+
+        # Verified browser can refresh GET with its cookie
+        status_ref, _, claim_ref = ctrl.get_page(sess.token, claim1)
+        self.assertEqual(status_ref, 200)
+        self.assertIsNone(claim_ref)
+
+        # Second browser without cookie (or wrong cookie) is now blocked with 403 claim_conflict
+        status2, _, claim2 = ctrl.get_page(sess.token, None)
+        self.assertEqual(status2, 403)
+        self.assertIsNone(claim2)
+        st_hijack_qq, body_hijack_qq, claim_hijack = ctrl.verify_qq(sess.token, "123456789", cookie_val="wrong")
+        self.assertEqual(st_hijack_qq, 403)
+        self.assertTrue(body_hijack_qq.get("claim_conflict"))
+        self.assertIsNone(claim_hijack)
+        st_hijack_api, body_hijack_api = await ctrl.get_status(sess.token, cookie_val=None)
+        self.assertEqual(st_hijack_api, 403)
+        self.assertTrue(body_hijack_api.get("claim_conflict"))
 
         # SMS rate limit
         st_sms1, _ = await ctrl.login_code_send(sess.token, cookie_val=claim1)
@@ -239,25 +259,36 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 origin_event=origin_ev,
             )
 
-            # Group config link enforces first-visit claim cookie + QQ gate
-            st_p1, html_p1, cfg_claim = ctrl.get_page(sess.token, None)
-            self.assertEqual(st_p1, 200)
-            self.assertIsNotNone(cfg_claim)
-            self.assertIn("1***1", html_p1)
-            st_p2, _, cfg_claim2 = ctrl.get_page(sess.token, None)
-            self.assertEqual(st_p2, 403)
-            self.assertIsNone(cfg_claim2)
+            # Group config link: crawler/preview GETs MUST NOT claim or lock out the user
+            for _ in range(3):
+                st_p1, html_p1, cfg_claim_get = ctrl.get_page(sess.token, None)
+                self.assertEqual(st_p1, 200)
+                self.assertIsNone(cfg_claim_get)
+                self.assertEqual(sess.claim_id, "")
+                self.assertIn("1***1", html_p1)
 
             # Blocked before QQ verify
-            st_pre, body_pre = await ctrl.get_state(sess.token, cookie_val=cfg_claim)
+            st_pre, body_pre = await ctrl.get_state(sess.token, cookie_val=None)
             self.assertEqual(st_pre, 403)
             self.assertTrue(body_pre.get("need_qq_verify"))
 
-            # Wrong QQ fails; right QQ unlocks
-            st_bad_qq, _ = ctrl.verify_qq(sess.token, "20002", cookie_val=cfg_claim)
+            # Wrong QQ fails without claiming; right QQ unlocks AND mints claim cookie
+            st_bad_qq, _, bad_claim = ctrl.verify_qq(sess.token, "20002", cookie_val=None)
             self.assertEqual(st_bad_qq, 403)
-            st_good_qq, _ = ctrl.verify_qq(sess.token, "10001", cookie_val=cfg_claim)
+            self.assertIsNone(bad_claim)
+            st_good_qq, _, cfg_claim = ctrl.verify_qq(sess.token, "10001", cookie_val=None)
             self.assertEqual(st_good_qq, 200)
+            self.assertIsNotNone(cfg_claim)
+
+            # Verified browser can reload GET with cookie; another browser without cookie gets 403 claim_conflict
+            st_reload, _, _ = ctrl.get_page(sess.token, cfg_claim)
+            self.assertEqual(st_reload, 200)
+            st_p2, _, cfg_claim2 = ctrl.get_page(sess.token, None)
+            self.assertEqual(st_p2, 403)
+            self.assertIsNone(cfg_claim2)
+            st_other_api, body_other_api = await ctrl.get_state(sess.token, cookie_val=None)
+            self.assertEqual(st_other_api, 403)
+            self.assertTrue(body_other_api.get("claim_conflict"))
 
             # State only exposes user 10001's accounts (never 20002)
             st, state_body = await ctrl.get_state(sess.token, cookie_val=cfg_claim)
@@ -297,6 +328,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     "auto_daily": True,
                     "tasks": ["DailyTask"],
                     "task_configs": {"DailyTask": {"Exit After Task": False, "Use Stamina": False}},
+                    "extra_options": {"workflow_name": "daily_flow"},
                 },
                 cookie_val=cfg_claim,
             )
@@ -304,6 +336,16 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(saved_body["account"]["task_configs"]["DailyTask"]["Exit After Task"])
             self.assertFalse(saved_body["account"]["task_configs"]["DailyTask"]["Use Stamina"])
             self.assertEqual(sync_events, [("okww", "10001", "okww_10001_1", True, origin_ev)])
+
+            # Verify disk persistence survives a brand-new CGMBindingStore reload
+            reloaded_bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            reloaded_acc = reloaded_bindings.resolve_account("okww", "10001", "okww_10001_1")
+            assert reloaded_acc is not None
+            self.assertTrue(reloaded_acc.auto_daily)
+            self.assertEqual(reloaded_acc.tasks, ["DailyTask"])
+            self.assertFalse(reloaded_acc.task_configs["DailyTask"]["Use Stamina"])
+            self.assertTrue(reloaded_acc.task_configs["DailyTask"]["Exit After Task"])
+            self.assertEqual(reloaded_acc.extra_options.get("workflow_name"), "daily_flow")
 
             # HTTPS cookie detection helper
             class _Req:
@@ -370,6 +412,91 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(path.startswith("/api/cloudgameuid/u/"), f"Bad route prefix: {path}")
                 hints = typing.get_type_hints(fn, fn.__globals__)
                 self.assertIsInstance(hints, dict, f"Failed type hints on {method} {path}")
+
+            # Route-level verification of deferred cookie setting on POST /verify-qq (HTTP & HTTPS proxy)
+            route_map = {(m, p): fn for m, p, fn in registered_user_routes}
+            login_sess = login_ctrl.store.create(
+                game_id="okww",
+                game_label="鸣潮 (OK-WW)",
+                user_id="555666",
+                alias="A1",
+                account_tag="okww_555666_a1",
+                cgm_task_id="t_route_1",
+                client=None,  # type: ignore[arg-type]
+                login_modes=["phone_sms"],
+                source_is_group=True,
+            )
+            cfg_sess = cfg_ctrl.store.create(
+                user_id="555666",
+                initial_game_id="okww",
+                source_is_group=True,
+            )
+
+            class _MockRouteRequest:
+                def __init__(self, *, body: dict | None = None, cookies: dict[str, str] | None = None, scheme: str = "http", xfp: str = "") -> None:
+                    self._body = body or {}
+                    self.cookies = dict(cookies or {})
+                    self.url = type("U", (), {"scheme": scheme})()
+                    self.headers = {"x-forwarded-proto": xfp} if xfp else {}
+
+                async def json(self) -> Any:
+                    return self._body
+
+            login_get = route_map[("GET", "/api/cloudgameuid/u/login/{auth_token}")]
+            login_verify = route_map[("POST", "/api/cloudgameuid/u/api/login/{auth_token}/verify-qq")]
+            cfg_get = route_map[("GET", "/api/cloudgameuid/u/config/{config_token}")]
+            cfg_verify = route_map[("POST", "/api/cloudgameuid/u/api/config/{config_token}/verify-qq")]
+
+            # 1) Multiple crawler GETs must NOT set any cookie or lock the session
+            for _ in range(2):
+                r_l = await login_get(login_sess.token, _MockRouteRequest(scheme="http", xfp="https"))
+                self.assertEqual(r_l.status_code, 200)
+                self.assertEqual(r_l.headers.get("Cache-Control"), "no-store")
+                self.assertEqual(r_l._cookies, {})
+                r_c = await cfg_get(cfg_sess.token, _MockRouteRequest(scheme="http"))
+                self.assertEqual(r_c.status_code, 200)
+                self.assertEqual(r_c._cookies, {})
+
+            # 2) POST /verify-qq mints HttpOnly claim cookie with dynamic secure flag (HTTPS proxy -> True, HTTP -> False)
+            r_lv = await login_verify(
+                login_sess.token,
+                _MockRouteRequest(body={"qq": "555666"}, scheme="http", xfp="https"),
+            )
+            self.assertEqual(r_lv.status_code, 200)
+            l_cookie = r_lv._cookies.get(self.user_web_mod.LOGIN_CLAIM_COOKIE)
+            assert l_cookie is not None
+            self.assertTrue(l_cookie["httponly"])
+            self.assertTrue(l_cookie["secure"])
+            self.assertEqual(l_cookie["samesite"], "lax")
+            self.assertEqual(l_cookie["path"], "/api/cloudgameuid/u/")
+
+            r_cv = await cfg_verify(
+                cfg_sess.token,
+                _MockRouteRequest(body={"qq": "555666"}, scheme="http"),
+            )
+            self.assertEqual(r_cv.status_code, 200)
+            c_cookie = r_cv._cookies.get(self.user_web_mod.CONFIG_CLAIM_COOKIE)
+            assert c_cookie is not None
+            self.assertTrue(c_cookie["httponly"])
+            self.assertFalse(c_cookie["secure"])
+            self.assertEqual(c_cookie["samesite"], "lax")
+
+            # 3) Another browser without cookie is now blocked with 403; verified browser with cookie gets 200
+            r_l_other = await login_get(login_sess.token, _MockRouteRequest())
+            self.assertEqual(r_l_other.status_code, 403)
+            r_l_same = await login_get(
+                login_sess.token,
+                _MockRouteRequest(cookies={self.user_web_mod.LOGIN_CLAIM_COOKIE: l_cookie["value"]}),
+            )
+            self.assertEqual(r_l_same.status_code, 200)
+
+            r_c_other = await cfg_get(cfg_sess.token, _MockRouteRequest())
+            self.assertEqual(r_c_other.status_code, 403)
+            r_c_same = await cfg_get(
+                cfg_sess.token,
+                _MockRouteRequest(cookies={self.user_web_mod.CONFIG_CLAIM_COOKIE: c_cookie["value"]}),
+            )
+            self.assertEqual(r_c_same.status_code, 200)
 
     async def test_admin_controller_hot_reschedule_and_legacy_deprecation_gating(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -538,11 +665,17 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 hints = typing.get_type_hints(fn, fn.__globals__)
                 self.assertIsInstance(hints, dict, f"Bad hints on {method} {path}")
 
-            # Updating schedule via admin controller hot-reschedules APScheduler job
+            # Updating schedule via admin controller hot-reschedules APScheduler job AND persists to disk
             before_jobs = len(scheduled_jobs)
             ok, _, saved = mgr_init._ADMIN_CONTROLLER.update_schedule(
                 "oknte",
-                {"auto_daily_time": "08:20", "task_timeout_minutes": 50},
+                {
+                    "auto_daily_enabled": True,
+                    "auto_daily_time": "08:20",
+                    "task_timeout_minutes": 50,
+                    "trigger": "nte",
+                    "default_tasks": ["DailyRoutineTask"],
+                },
             )
             self.assertTrue(ok)
             self.assertEqual(saved["auto_daily_time"], "08:20")
@@ -551,6 +684,25 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scheduled_jobs[-1][1]["hour"], 8)
             self.assertEqual(scheduled_jobs[-1][1]["minute"], 20)
             self.assertTrue(scheduled_jobs[-1][1]["replace_existing"])
+
+            # Verify schedule persistence survives a fresh CGMGameScheduleStore reload from disk
+            reloaded_sched_store = loaded["CloudGameUID/cloudgameuid_manager/schedules.py"].CGMGameScheduleStore(
+                mgr_init._SCHEDULE_STORE.path
+            )
+            reloaded_oknte = reloaded_sched_store.get("oknte")
+            self.assertEqual(reloaded_oknte.auto_daily_time, "08:20")
+            self.assertEqual(reloaded_oknte.task_timeout_minutes, 50)
+            self.assertEqual(reloaded_oknte.trigger, "nte")
+            self.assertEqual(reloaded_oknte.default_tasks, ["DailyRoutineTask"])
+
+            # Invalid schedule update is rejected without clobbering saved disk state
+            ok_bad, err_bad, _ = mgr_init._ADMIN_CONTROLLER.update_schedule(
+                "oknte",
+                {"task_timeout_minutes": 999, "default_tasks": []},
+            )
+            self.assertFalse(ok_bad)
+            self.assertTrue(err_bad)
+            self.assertEqual(reloaded_sched_store.get("oknte").task_timeout_minutes, 50)
 
             # Natural chat must not match any CGM per-game SV regex
             for sv_name, _, pattern in registered_svs:

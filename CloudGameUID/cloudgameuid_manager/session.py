@@ -417,7 +417,11 @@ class CGMSessionManager:
 
         if not initial_logged_in:
             with suppress(CGMClientError):
-                await client.login_open(gid, force=not allow_reuse_saved)
+                await client.login_open(
+                    gid,
+                    force=not allow_reuse_saved,
+                    account_tag=tracked.account_tag,
+                )
 
         login_sess = self.login_store.create(
             game_id=gid,

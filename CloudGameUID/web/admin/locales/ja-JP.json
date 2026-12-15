@@ -47,7 +47,14 @@
     "trigger": "ショートカットコマンド（再読込後に反映）",
     "defaultTasks": "デフォルト日次タスク（カンマ区切り）",
     "save": "ゲーム設定を保存",
+    "saving": "保存中...",
     "saved": "{game} の日次時刻・タイムアウトを保存しました",
+    "unsaved": "未保存の変更あり",
+    "confirmDiscard": "現在のゲームに未保存の変更があります。破棄して切り替えますか？",
+    "invalidTime": "日次実行時刻は HH:MM 形式で入力してください（例: 05:30）",
+    "invalidTimeout": "タスクタイムアウトは 1〜180 の整数（分）で入力してください",
+    "invalidTrigger": "ショートカットコマンドは空にできません",
+    "invalidTasks": "デフォルト日次タスクは空にできません",
     "disabledShort": "無効"
   },
   "status": {

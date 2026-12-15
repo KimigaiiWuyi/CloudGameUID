@@ -16,6 +16,8 @@ html.dark {
   --card-bg: hsl(var(--card, 222 28% 13%));
   --border-col: hsl(var(--border, 217 24% 22%));
   --muted-fg: hsl(var(--muted-foreground, 215 20% 65%));
+  --accent: hsl(var(--primary, 217 91% 60%));
+  --accent-fg: hsl(var(--primary-foreground, 210 40% 98%));
   --input-bg: hsl(var(--background, 224 30% 9%));
   --subtle-bg: hsl(var(--muted, 222 25% 17%));
 }
@@ -281,16 +283,38 @@ th {
   font-size: 12px;
 }
 
-.toast {
-  padding: 10px 14px;
-  border-radius: 10px;
-  margin-bottom: 14px;
-  font-size: 13px;
-  border: 1px solid var(--border-col);
-  background: var(--card-bg);
+tbody tr.clickable-row {
+  cursor: pointer;
+  transition: background .12s;
 }
 
-.toast.ok { border-color: rgba(34, 197, 94, 0.45); color: #22c55e; }
-.toast.err { border-color: rgba(239, 68, 68, 0.45); color: #ef4444; }
+tbody tr.clickable-row:hover {
+  background: var(--subtle-bg);
+}
+
+tbody tr.active-row {
+  background: var(--subtle-bg);
+  outline: 1px solid var(--accent);
+}
+
+.toast {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  z-index: 999;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--border-col);
+  background: var(--card-bg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.toast.ok { border-color: rgba(34, 197, 94, 0.55); color: #22c55e; }
+.toast.err { border-color: rgba(239, 68, 68, 0.55); color: #ef4444; }
 .inline-msg { margin-left: 6px; }
+.inline-msg.ok { color: #22c55e; }
+.inline-msg.err { color: #ef4444; }
 .hidden { display: none !important; }

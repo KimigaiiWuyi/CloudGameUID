@@ -110,11 +110,33 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cat), 1)
         self.assertEqual(seen[1][2], "Bearer secret-tok")
 
+        # QR start & refresh pass account_tag to POST backends (bgi/m7a) and fallback to GET for okef
+        qr_bodies: list[tuple[str, Any]] = []
+        orig_handler = handler
+
+        def qr_handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            if path.startswith("/api/games/bgi/api/cloudgame/login/qrcode/"):
+                qr_bodies.append((path, body))
+                return _FakeResponse(200, {"success": True, "data": {"has_qrcode": True}})
+            return orig_handler(method, path, body, params, headers)
+
+        http_client._handler = qr_handler
+        qr_bgi = await client.login_qrcode_start("bgi", account_tag="bgi_10001_main")
+        self.assertTrue(qr_bgi["data"]["has_qrcode"])
+        await client.login_qrcode_refresh("bgi", account_tag="bgi_10001_main")
+        self.assertEqual(
+            qr_bodies,
+            [
+                ("/api/games/bgi/api/cloudgame/login/qrcode/start", {"account_tag": "bgi_10001_main"}),
+                ("/api/games/bgi/api/cloudgame/login/qrcode/refresh", {"account_tag": "bgi_10001_main"}),
+            ],
+        )
+
         # QR start & refresh fallback to GET /api/cloudgame/login/qrcode?refresh=false|true
-        qr = await client.login_qrcode_start("okef")
+        qr = await client.login_qrcode_start("okef", account_tag="okef_10001_main")
         self.assertEqual(qr["data"]["stage"], "qr_ready")
         self.assertEqual(qr["data"]["refresh"], "false")
-        qr_ref = await client.login_qrcode_refresh("okef")
+        qr_ref = await client.login_qrcode_refresh("okef", account_tag="okef_10001_main")
         self.assertEqual(qr_ref["data"]["refresh"], "true")
 
         # BGI logs unwrap data["logs"]
@@ -160,8 +182,11 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         # EXIT_LOGIN_REQUIRED = 21 MUST invalidate session even without keyword text
         self.assertTrue(is_login_req({"error": "task failed", "result": {"last_exit_code": 21}}))
         self.assertTrue(is_login_req({"error": "", "result": {"last_result": "login_required"}}))
-        # OK-NTE should not advertise broken wanmei tab
+        # OK-NTE should not advertise broken wanmei or unsupported qrcode tab; m7a/okef/bgi support qrcode
         self.assertNotIn("wanmei", self.schedules_mod.DEFAULT_GAME_METADATA["oknte"]["login_modes"])
+        self.assertNotIn("qrcode", self.schedules_mod.DEFAULT_GAME_METADATA["oknte"]["login_modes"])
+        for qr_gid in ("m7a", "okef", "bgi"):
+            self.assertIn("qrcode", self.schedules_mod.DEFAULT_GAME_METADATA[qr_gid]["login_modes"])
 
     async def test_group_login_direct_in_group_with_at_and_optional_confirm(self) -> None:
         task_state = {"status": "running"}

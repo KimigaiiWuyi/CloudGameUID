@@ -47,7 +47,14 @@
     "trigger": "Shortcut Command Trigger (reload required)",
     "defaultTasks": "Default Daily Tasks (comma-separated)",
     "save": "Save Game Config",
+    "saving": "Saving...",
     "saved": "Saved schedule & timeout for {game}",
+    "unsaved": "Unsaved changes",
+    "confirmDiscard": "You have unsaved changes for this game. Discard them and switch?",
+    "invalidTime": "Daily run time must be in HH:MM format (e.g. 05:30)",
+    "invalidTimeout": "Task timeout must be an integer between 1 and 180 minutes",
+    "invalidTrigger": "Shortcut command trigger cannot be empty",
+    "invalidTasks": "Default daily tasks cannot be empty",
     "disabledShort": "off"
   },
   "status": {
