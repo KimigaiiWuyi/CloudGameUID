@@ -343,12 +343,14 @@ class CloudGameManagerClient:
         )
         return resp.get("data") if isinstance(resp.get("data"), dict) else {}
 
-    async def stop_current_queue_task(self) -> dict[str, Any]:
-        resp = await self._request_json("POST", "/api/queue/stop-current", json_body={})
+    async def stop_current_queue_task(self, *, pool: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"pool": pool} if pool else {}
+        resp = await self._request_json("POST", "/api/queue/stop-current", json_body=body)
         return resp.get("data") if isinstance(resp.get("data"), dict) else {}
 
-    async def clear_waiting_queue(self) -> dict[str, Any]:
-        resp = await self._request_json("POST", "/api/queue/clear", json_body={})
+    async def clear_waiting_queue(self, *, pool: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"pool": pool} if pool else {}
+        resp = await self._request_json("POST", "/api/queue/clear", json_body=body)
         return resp.get("data") if isinstance(resp.get("data"), dict) else {}
 
     # ── Proxied Game Backend APIs (/api/games/{game_id}/...) ──
@@ -459,23 +461,33 @@ class CloudGameManagerClient:
 
     # ── Proxied Cloud-Game Login Endpoints ──
 
-    async def cloudgame_start(self, game_id: str, *, account_tag: str) -> dict[str, Any]:
+    async def cloudgame_start(
+        self,
+        game_id: str,
+        *,
+        account_tag: str,
+        purpose: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"account_tag": account_tag}
+        if purpose:
+            body["purpose"] = purpose
         payload = await self.game_json(
             game_id,
             "POST",
             "/api/cloudgame/start",
-            json_body={"account_tag": account_tag},
+            json_body=body,
             timeout=max(self.timeout, 90.0),
             require_success=False,
         )
         return payload
 
-    async def cloudgame_stop(self, game_id: str) -> dict[str, Any]:
+    async def cloudgame_stop(self, game_id: str, *, purpose: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"purpose": purpose} if purpose else {}
         return await self.game_json(
             game_id,
             "POST",
             "/api/cloudgame/stop",
-            json_body={},
+            json_body=body,
             require_success=False,
         )
 

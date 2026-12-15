@@ -315,6 +315,101 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await mgr.shutdown()
 
+    async def test_dual_queue_format_stop_cancel_and_clear_all(self) -> None:
+        recorded_calls: list[tuple[str, str, Any]] = []
+        dual_snap = {
+            "current": {
+                "task_id": "t_run_9",
+                "game_id": "okww",
+                "kind": "run_tasks",
+                "status": "running",
+                "account_tag": "okww_1111111_a",
+                "requester": {"user_id": "1111111", "alias": "鸣潮大号"},
+            },
+            "waiting": [
+                {
+                    "task_id": "t_wait_1",
+                    "game_id": "bgi",
+                    "kind": "run_tasks",
+                    "status": "queued",
+                    "requester": {"user_id": "2222222", "alias": "原神号"},
+                }
+            ],
+            "login_current": {
+                "task_id": "t_login_9",
+                "game_id": "m7a",
+                "kind": "login_session",
+                "status": "running",
+                "requester": {"user_id": "3333333", "alias": "星铁号"},
+            },
+            "login_waiting": [
+                {
+                    "task_id": "t_login_w1",
+                    "game_id": "okef",
+                    "kind": "login_session",
+                    "status": "queued",
+                    "requester": {"user_id": "4444444", "alias": "终末地号"},
+                }
+            ],
+        }
+        legacy_snap = {
+            "current": dual_snap["current"],
+            "waiting": [],
+        }
+        mode = {"dual": True}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            recorded_calls.append((method, path, body))
+            if path == "/api/queue":
+                return _FakeResponse(200, {"success": True, "data": dual_snap if mode["dual"] else legacy_snap})
+            if path == "/api/queue/stop-current":
+                return _FakeResponse(200, {"success": True, "data": {"stopped": True}})
+            if path == "/api/queue/clear":
+                return _FakeResponse(200, {"success": True, "data": {"cleared": 2}})
+            if path.startswith("/api/queue/tasks/") and path.endswith("/cancel"):
+                return _FakeResponse(200, {"success": True, "data": {"cancelled": True}})
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules)
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+
+            # Dual queue formatting shows BOTH 任务队列 and 登录队列 with QQ masking for non-owner
+            text = await mgr.format_queue_text(client, viewer_user_id="3333333", is_owner=False)
+            self.assertIn("任务队列", text)
+            self.assertIn("登录队列", text)
+            self.assertIn("t_run_9", text)
+            self.assertIn("t_login_9", text)
+            self.assertIn("t_login_w1", text)
+            self.assertIn("3333333", text)
+            self.assertNotIn("1111111", text)
+            self.assertNotIn("4444444", text)
+
+            # Backward compatibility when login_current / login_waiting are absent
+            mode["dual"] = False
+            legacy_text = await mgr.format_queue_text(client, viewer_user_id="1111111", is_owner=False)
+            self.assertNotIn("登录队列", legacy_text)
+            self.assertIn("t_run_9", legacy_text)
+
+            # Stopping own active login sends pool="login"
+            mode["dual"] = True
+            stop_msg = await mgr.stop_current(client, user_id="3333333", user_pm=6)
+            self.assertIn("登录会话", stop_msg)
+            self.assertIn(("POST", "/api/queue/stop-current", {"pool": "login"}), recorded_calls)
+
+            # Cancelling queued login works across login_waiting
+            cancel_msg = await mgr.cancel_queued(client, user_id="4444444", user_pm=6)
+            self.assertIn("#t_login_w1", cancel_msg)
+
+            # Clear queue + stop_active sends pool="all" to both /clear and /stop-current
+            clear_msg = await mgr.clear_queue(client, user_pm=1, stop_active=True)
+            self.assertIn("任务与登录", clear_msg)
+            self.assertIn(("POST", "/api/queue/clear", {"pool": "all"}), recorded_calls)
+            self.assertIn(("POST", "/api/queue/stop-current", {"pool": "all"}), recorded_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

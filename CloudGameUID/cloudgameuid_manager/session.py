@@ -374,7 +374,7 @@ class CGMSessionManager:
     ) -> Any:
         gid = tracked.game_id
         try:
-            await client.cloudgame_start(gid, account_tag=tracked.account_tag)
+            await client.cloudgame_start(gid, account_tag=tracked.account_tag, purpose="login")
             st_resp = await client.login_status(gid)
         except CGMMaintenanceError as err:
             with suppress(CGMClientError):
@@ -830,22 +830,55 @@ class CGMSessionManager:
                 qq_part = f" | QQ {shown}"
             return f"#{t.get('task_id')} [{label}] {kind_label} | 账号：{alias}{qq_part}"
 
+        has_dual = (
+            "login_current" in snap
+            or "login_waiting" in snap
+            or (isinstance(snap.get("queues"), dict) and "login" in snap["queues"])
+        )
+        login_cur = snap.get("login_current")
+        login_waiting = snap.get("login_waiting") if isinstance(snap.get("login_waiting"), list) else []
+        if not login_cur and isinstance(snap.get("queues"), dict):
+            login_q = snap["queues"].get("login")
+            if isinstance(login_q, dict):
+                login_cur = login_q.get("current")
+                if not login_waiting and isinstance(login_q.get("waiting"), list):
+                    login_waiting = login_q["waiting"]
+
         lines = ["🎮 CloudGameManager 全局共享队列状态"]
         cur = snap.get("current")
+        waiting = snap.get("waiting") if isinstance(snap.get("waiting"), list) else []
+
+        if has_dual:
+            lines.append("── 📋 任务队列 ──")
         if isinstance(cur, dict):
             lines.append(f"▶️ 正在执行：{_fmt_item(cur)} ({cur.get('status')})")
         else:
-            lines.append("🟢 当前状态：空闲（无运行中任务）")
+            lines.append("🟢 任务队列：空闲（无运行中任务）" if has_dual else "🟢 当前状态：空闲（无运行中任务）")
 
-        waiting = snap.get("waiting") if isinstance(snap.get("waiting"), list) else []
         if waiting:
-            lines.append(f"📋 等待队列（共 {len(waiting)} 项）：")
+            lines.append(f"📋 等待任务（共 {len(waiting)} 项）：")
             for idx, item in enumerate(waiting, start=1):
                 if isinstance(item, dict):
                     lines.append(f"{idx}. {_fmt_item(item)}")
-            lines.append(f"💡 发送 {cmd_prefix}取消[序号/#ID] 可取消排队，主人发送 {cmd_prefix}强停 可中断当前任务。")
         else:
-            lines.append("📋 等待队列：空")
+            lines.append("📋 等待任务：空" if has_dual else "📋 等待队列：空")
+
+        if has_dual:
+            lines.append("── 🔐 登录队列（独立共享浏览器） ──")
+            if isinstance(login_cur, dict):
+                lines.append(f"🔑 正在登录：{_fmt_item(login_cur)} ({login_cur.get('status')})")
+            else:
+                lines.append("🟢 登录队列：空闲")
+            if login_waiting:
+                lines.append(f"⏳ 等待登录（共 {len(login_waiting)} 项）：")
+                for idx, item in enumerate(login_waiting, start=1):
+                    if isinstance(item, dict):
+                        lines.append(f"{idx}. {_fmt_item(item)}")
+            else:
+                lines.append("⏳ 等待登录：空")
+
+        if waiting or login_waiting:
+            lines.append(f"💡 发送 {cmd_prefix}取消[序号/#ID] 可取消排队，主人发送 {cmd_prefix}强停 / {cmd_prefix}强停全部 可中断当前任务。")
         return "\n".join(lines)
 
     async def stop_current(
@@ -861,20 +894,45 @@ class CGMSessionManager:
             snap = await client.get_queue_snapshot(history_limit=0)
         except CGMClientError as exc:
             return f"❌ 无法获取队列状态：{exc.message}"
-        cur = snap.get("current")
-        if not isinstance(cur, dict):
+
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(snap.get("current"), dict):
+            candidates.append(("task", snap["current"]))
+        if isinstance(snap.get("login_current"), dict):
+            candidates.append(("login", snap["login_current"]))
+        if not candidates:
             return "ℹ️ 当前 CloudGameManager 队列中没有正在执行的任务。"
-        if game_id and str(cur.get("game_id") or "").lower() != game_id.lower():
-            return f"ℹ️ 当前运行的是 [{cur.get('game_id')}] 任务，非当前游戏，未予停止。跨游戏强停请使用 cg强停。"
-        req = cur.get("requester") if isinstance(cur.get("requester"), dict) else {}
-        cur_uid = str(req.get("user_id") or "")
-        if cur_uid != str(user_id) and not owner:
+
+        # Prefer matching game_id & caller ownership across task and login pools
+        uid_str = str(user_id)
+        chosen: tuple[str, dict[str, Any]] | None = None
+        for pool, item in candidates:
+            if game_id and str(item.get("game_id") or "").lower() != game_id.lower():
+                continue
+            req = item.get("requester") if isinstance(item.get("requester"), dict) else {}
+            if str(req.get("user_id") or "") == uid_str:
+                chosen = (pool, item)
+                break
+        if chosen is None and owner:
+            for pool, item in candidates:
+                if game_id and str(item.get("game_id") or "").lower() != game_id.lower():
+                    continue
+                chosen = (pool, item)
+                break
+
+        if chosen is None:
+            if game_id and all(str(it.get("game_id") or "").lower() != game_id.lower() for _, it in candidates):
+                running_games = " / ".join(str(it.get("game_id") or "") for _, it in candidates)
+                return f"ℹ️ 当前运行的是 [{running_games}]，非当前游戏，未予停止。跨游戏强停请使用 cg强停。"
             return "⏳ 当前正在执行其他用户的云游戏任务，仅本人或 Bot 主人可停止。"
+
+        pool, cur = chosen
         try:
-            await client.stop_current_queue_task()
+            await client.stop_current_queue_task(pool=pool)
         except CGMClientError as exc:
             return f"❌ 停止任务失败：{exc.message}"
-        return f"⏹️ 已请求停止任务 #{cur.get('task_id')} [{cur.get('game_id')}]。"
+        pool_label = "登录会话" if pool == "login" else "任务"
+        return f"⏹️ 已请求停止{pool_label} #{cur.get('task_id')} [{cur.get('game_id')}]。"
 
     async def cancel_queued(
         self,
@@ -890,7 +948,9 @@ class CGMSessionManager:
             snap = await client.get_queue_snapshot(history_limit=0)
         except CGMClientError as exc:
             return f"❌ 无法获取队列状态：{exc.message}"
-        waiting = [w for w in (snap.get("waiting") or []) if isinstance(w, dict)]
+        task_waiting = [w for w in (snap.get("waiting") or []) if isinstance(w, dict)]
+        login_waiting = [w for w in (snap.get("login_waiting") or []) if isinstance(w, dict)]
+        waiting = [*task_waiting, *login_waiting]
         if not waiting:
             return "📭 当前等待队列为空。"
 
@@ -947,12 +1007,12 @@ class CGMSessionManager:
             return "❌ 仅 Bot 主人可清空共享队列。"
         parts: list[str] = []
         try:
-            res = await client.clear_waiting_queue()
+            res = await client.clear_waiting_queue(pool="all")
             cleared = int(res.get("cleared") or 0)
-            parts.append(f"🧹 已清空等待队列中 {cleared} 个任务。")
+            parts.append(f"🧹 已清空任务与登录等待队列中共 {cleared} 个任务。")
             if stop_active:
-                await client.stop_current_queue_task()
-                parts.append("⚡ 已请求强制中断当前运行中的任务。")
+                await client.stop_current_queue_task(pool="all")
+                parts.append("⚡ 已请求强制中断当前运行中的任务与登录会话。")
         except CGMClientError as exc:
             return f"❌ 清空队列失败：{exc.message}"
         return "\n".join(parts)
