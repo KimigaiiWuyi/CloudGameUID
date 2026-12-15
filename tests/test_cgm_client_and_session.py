@@ -67,6 +67,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                 "CloudGameUID/cloudgameuid_manager/schedules.py",
                 "CloudGameUID/cloudgameuid_manager/bindings.py",
                 "CloudGameUID/cloudgameuid_manager/client.py",
+                "CloudGameUID/cloudgameuid_manager/pins.py",
                 "CloudGameUID/cloudgameuid_manager/user_web.py",
                 "CloudGameUID/cloudgameuid_manager/session.py",
             ],

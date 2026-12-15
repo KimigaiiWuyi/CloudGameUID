@@ -10,6 +10,7 @@ TEMP_PATH: Path = MAIN_PATH / "temp"
 CGM_BINDINGS_PATH: Path = MAIN_PATH / "cgm_bindings.json"
 CGM_SCHEDULES_PATH: Path = MAIN_PATH / "cgm_game_schedules.json"
 CGM_SCHEMA_CACHE_PATH: Path = MAIN_PATH / "cgm_schema_cache.json"
+CGM_PINS_PATH: Path = MAIN_PATH / "cgm_user_pins.json"
 OKWW_BINDINGS_PATH: Path = MAIN_PATH / "okww_bindings.json"
 SRA_BINDINGS_PATH: Path = MAIN_PATH / "sra_bindings.json"
 
@@ -40,6 +41,7 @@ def _register_backup_hints() -> None:
     try:
         register_backup_path("CloudGameUID", CONFIG_PATH, "config", "CloudGameUID 插件配置")
         register_backup_path("CloudGameUID", CGM_BINDINGS_PATH, "user_data", "CloudGameManager 账号绑定与用户任务配置")
+        register_backup_path("CloudGameUID", CGM_PINS_PATH, "user_data", "CloudGameManager 用户网页安全 4 位密码哈希")
         register_backup_path("CloudGameUID", CGM_SCHEDULES_PATH, "config", "CloudGameManager 各游戏每日调度与超时配置")
         register_backup_path("CloudGameUID", OKWW_BINDINGS_PATH, "user_data", "[已废弃] 旧版 OK-WW 账号绑定数据")
         register_backup_path("CloudGameUID", SRA_BINDINGS_PATH, "user_data", "[已废弃] 旧版 SRA 账号绑定数据")

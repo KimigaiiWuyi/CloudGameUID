@@ -17,7 +17,15 @@ from gsuid_core.logger import logger
 
 from .bindings import CGMBindingStore, CGMBoundAccount
 from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
-from .schedules import DEFAULT_GAME_METADATA, CGMGameScheduleStore, CGMSchemaCacheStore
+from .pins import CGMUserPinStore, is_valid_pin_format
+from .schedules import (
+    DEFAULT_GAME_METADATA,
+    CGMGameScheduleStore,
+    CGMSchemaCacheStore,
+    filter_allowed_task_configs,
+    filter_allowed_tasks,
+    is_task_allowed_for_game,
+)
 from ..utils.sender import mask_user_id, sanitize_token
 
 try:
@@ -153,14 +161,14 @@ class UnifiedLoginSession:
     done: bool = False
     pending_chat_confirm: bool = False
     confirm_code: str = ""
-    qq_verified: bool = True
+    pin_verified: bool = False
     claim_id: str = ""
     saw_not_logged_in: bool = True
     maintenance_detail: str = ""
     sms_send_count: int = 0
     last_sms_sent_at: float = 0.0
     verify_fail_count: int = 0
-    qq_fail_count: int = 0
+    pin_fail_count: int = 0
 
     @property
     def is_expired(self) -> bool:
@@ -208,7 +216,7 @@ class UnifiedLoginSessionStore:
             require_chat_confirm=bool(source_is_group and require_chat_confirm),
             created_at=now,
             expires_at=now + max(30.0, min(1800.0, float(ttl_seconds))),
-            qq_verified=not bool(source_is_group),
+            pin_verified=False,
             saw_not_logged_in=not initial_logged_in,
         )
         with self._lock:
@@ -280,6 +288,14 @@ class UnifiedLoginSessionStore:
         with self._lock:
             return self._sessions.pop(token, None)
 
+    def revoke_for_user(self, user_id: str) -> int:
+        uid = str(user_id)
+        with self._lock:
+            tokens = [tok for tok, s in self._sessions.items() if s.user_id == uid]
+            for tok in tokens:
+                self._sessions.pop(tok, None)
+            return len(tokens)
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
@@ -305,9 +321,9 @@ class UserTaskConfigSession:
     origin_event: Any = None
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
-    qq_verified: bool = True
+    pin_verified: bool = False
     claim_id: str = ""
-    qq_fail_count: int = 0
+    pin_fail_count: int = 0
 
     @property
     def is_expired(self) -> bool:
@@ -342,7 +358,7 @@ class UserTaskConfigSessionStore:
             origin_event=origin_event,
             created_at=now,
             expires_at=now + max(60.0, min(3600.0, float(ttl_seconds))),
-            qq_verified=not bool(source_is_group),
+            pin_verified=False,
         )
         with self._lock:
             self._cleanup_locked(now)
@@ -369,6 +385,14 @@ class UserTaskConfigSessionStore:
         with self._lock:
             self._sessions.pop(token, None)
 
+    def revoke_for_user(self, user_id: str) -> int:
+        uid = str(user_id)
+        with self._lock:
+            tokens = [tok for tok, s in self._sessions.items() if s.user_id == uid]
+            for tok in tokens:
+                self._sessions.pop(tok, None)
+            return len(tokens)
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
@@ -389,7 +413,12 @@ def _safe_json_for_script(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
 
 
-def render_unified_login_html(session: UnifiedLoginSession, *, claim_conflict: bool = False) -> str:
+def render_unified_login_html(
+    session: UnifiedLoginSession,
+    *,
+    pin_is_set: bool = False,
+    claim_conflict: bool = False,
+) -> str:
     template = _load_login_template()
     masked_qq = mask_user_id(session.user_id)
     bootstrap = {
@@ -399,7 +428,8 @@ def render_unified_login_html(session: UnifiedLoginSession, *, claim_conflict: b
         "alias": session.alias,
         "masked_qq": masked_qq,
         "source_is_group": session.source_is_group,
-        "qq_verified": session.qq_verified,
+        "pin_verified": session.pin_verified,
+        "pin_is_set": bool(pin_is_set),
         "require_chat_confirm": session.require_chat_confirm,
         "login_modes": session.login_modes,
         "expires_at_ms": int(session.expires_at * 1000),
@@ -414,7 +444,12 @@ def render_unified_login_html(session: UnifiedLoginSession, *, claim_conflict: b
     )
 
 
-def render_user_config_html(session: UserTaskConfigSession, *, claim_conflict: bool = False) -> str:
+def render_user_config_html(
+    session: UserTaskConfigSession,
+    *,
+    pin_is_set: bool = False,
+    claim_conflict: bool = False,
+) -> str:
     template = _load_config_template()
     masked_qq = mask_user_id(session.user_id)
     bootstrap = {
@@ -422,7 +457,8 @@ def render_user_config_html(session: UserTaskConfigSession, *, claim_conflict: b
         "initial_game_id": session.initial_game_id,
         "masked_qq": masked_qq,
         "source_is_group": session.source_is_group,
-        "qq_verified": session.qq_verified,
+        "pin_verified": session.pin_verified,
+        "pin_is_set": bool(pin_is_set),
         "claim_conflict": claim_conflict,
         "expires_at_ms": int(session.expires_at * 1000),
         "api_base": f"{CGM_USER_ROUTE_PREFIX}/api/config/{session.token}",
@@ -471,10 +507,12 @@ async def build_login_link_message(
         f"请本人点击或复制下方链接在浏览器中打开：{login_url}",
         f"⏰ 有效期 {ttl_min} 分钟，登录完成后立即失效。",
     ]
-    if is_group:
-        lines.append("🛡️ 群聊安全保护：请打开后输入本人 QQ 号完成身份校验，校验通过后将锁定当前浏览器会话，防止他人误点或链接预览误锁。")
-        if require_chat_confirm:
-            lines.append(f"🔑 网页登录完成后，请在群聊发送「{cmd_prefix}确认 <4位确认码>」完成最终绑定。")
+    lines.append(
+        f"🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        f"忘记密码可随时发送「{cmd_prefix}重置密码」无需验证重置。"
+    )
+    if is_group and require_chat_confirm:
+        lines.append(f"🔑 网页登录完成后，请在群聊发送「{cmd_prefix}确认 <4位确认码>」完成最终绑定。")
     lines.append("⚠️ 风险提示：云游戏自动化存在封禁风险，登录态保存于自建服务端，请仅在信任的私人 Bot 使用。")
 
     text = "\n".join(lines)
@@ -529,8 +567,10 @@ def build_config_link_message(
         f"打开链接自定义你的每日任务与任务详细选项：{config_url}",
         f"⏰ 链接 {ttl_min} 分钟内有效，仅可修改你本人的账号任务配置（不含任何账号凭证）。",
     ]
-    if is_group:
-        lines.append("🛡️ 群聊安全保护：请打开后输入本人 QQ 号完成身份校验，校验通过后将锁定当前浏览器会话，防止他人误点或链接预览误锁。")
+    lines.append(
+        "🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        "忘记密码可随时发送「cg重置密码」无需验证重置。"
+    )
     text = "\n".join(lines)
     if is_group and MessageSegment is not None:
         return [MessageSegment.at(str(user_id)), MessageSegment.text(f"\n{text}")]
@@ -548,6 +588,35 @@ def _default_temp_dir() -> Path:
 # ── Unified Login Web Controller ──
 
 
+class _InMemoryPinStore:
+    """Fallback in-memory PIN store used only when tests omit an explicit disk-backed CGMUserPinStore."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._pins: dict[str, str] = {}
+
+    def has_pin(self, user_id: str) -> bool:
+        with self._lock:
+            return str(user_id) in self._pins
+
+    def set_pin(self, user_id: str, pin: str) -> None:
+        clean = str(pin or "").strip()
+        if not is_valid_pin_format(clean):
+            raise ValueError("安全密码必须为 4 位纯数字（例如 1234）")
+        with self._lock:
+            self._pins[str(user_id)] = clean
+
+    def verify_pin(self, user_id: str, pin: str) -> bool:
+        clean = str(pin or "").strip()
+        with self._lock:
+            expected = self._pins.get(str(user_id), "")
+            return bool(expected and is_valid_pin_format(clean) and hmac.compare_digest(clean, expected))
+
+    def reset_pin(self, user_id: str) -> bool:
+        with self._lock:
+            return self._pins.pop(str(user_id), None) is not None
+
+
 class UnifiedLoginWebController:
     """Framework-agnostic handler layer for /api/cloudgameuid/u/login/{token} endpoints."""
 
@@ -555,16 +624,18 @@ class UnifiedLoginWebController:
         self,
         store: UnifiedLoginSessionStore | None = None,
         *,
+        pin_store: CGMUserPinStore | Any | None = None,
         sms_cooldown_seconds: float = 60.0,
         max_sms_sends: int = 3,
         max_verify_failures: int = 5,
-        max_qq_failures: int = 5,
+        max_pin_failures: int = 5,
     ) -> None:
         self.store = store or CGM_LOGIN_STORE
+        self.pin_store = pin_store if pin_store is not None else _InMemoryPinStore()
         self._sms_cooldown_seconds = max(0.0, float(sms_cooldown_seconds))
         self._max_sms_sends = max(1, int(max_sms_sends))
         self._max_verify_failures = max(1, int(max_verify_failures))
-        self._max_qq_failures = max(1, int(max_qq_failures))
+        self._max_pin_failures = max(1, int(max_pin_failures))
 
     def _check_claim_cookie(
         self,
@@ -573,9 +644,7 @@ class UnifiedLoginWebController:
         *,
         require_claimed: bool = False,
     ) -> bool:
-        """Check browser claim cookie on group-originated login sessions without mutating state."""
-        if not session.source_is_group:
-            return True
+        """Check browser claim cookie without mutating state."""
         incoming = str(cookie_val or "").strip()
         with self.store._lock:
             if not session.claim_id:
@@ -587,42 +656,33 @@ class UnifiedLoginWebController:
         auth_token: str,
         cookie_val: str | None,
         *,
-        require_qq_verified: bool = True,
+        require_pin_verified: bool = True,
     ) -> tuple[UnifiedLoginSession | None, tuple[int, dict[str, Any]] | None]:
         session = self.store.get(auth_token)
         if session is None:
             return None, (404, {"ok": False, "expired": True, "message": "登录链接已失效或已完成"})
-        if session.source_is_group:
-            incoming = str(cookie_val or "").strip()
-            with self.store._lock:
-                has_claim = bool(session.claim_id)
-                claim_matches = has_claim and bool(incoming) and hmac.compare_digest(session.claim_id, incoming)
-                qq_ok = session.qq_verified
-            if has_claim and not claim_matches:
-                return None, (
-                    403,
-                    {
-                        "ok": False,
-                        "claim_conflict": True,
-                        "message": "该群聊登录链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
-                    },
-                )
-            if require_qq_verified and (not qq_ok or not has_claim):
-                return None, (
-                    403,
-                    {
-                        "ok": False,
-                        "need_qq_verify": True,
-                        "message": "请先输入发起登录的本人 QQ 号完成身份确认。",
-                    },
-                )
-        elif require_qq_verified and not session.qq_verified:
+        incoming = str(cookie_val or "").strip()
+        with self.store._lock:
+            has_claim = bool(session.claim_id)
+            claim_matches = has_claim and bool(incoming) and hmac.compare_digest(session.claim_id, incoming)
+            pin_ok = session.pin_verified
+        if has_claim and not claim_matches:
             return None, (
                 403,
                 {
                     "ok": False,
-                    "need_qq_verify": True,
-                    "message": "请先输入发起登录的本人 QQ 号完成身份确认。",
+                    "claim_conflict": True,
+                    "message": "该登录链接已被通过密码校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
+                },
+            )
+        if require_pin_verified and (not pin_ok or not has_claim):
+            return None, (
+                403,
+                {
+                    "ok": False,
+                    "need_pin_verify": True,
+                    "pin_is_set": self.pin_store.has_pin(session.user_id),
+                    "message": "请先输入 4 位数字安全密码解锁本次登录。",
                 },
             )
         return session, None
@@ -631,49 +691,65 @@ class UnifiedLoginWebController:
         session = self.store.get(auth_token)
         if session is None:
             return 404, render_expired_html("登录链接已失效"), None
+        pin_is_set = self.pin_store.has_pin(session.user_id)
         # Never mint/bind claim_id on GET (prevents QQ link preview crawlers / in-app WebView prefetch lockout)
         if not self._check_claim_cookie(session, cookie_val, require_claimed=False):
-            return 403, render_unified_login_html(session, claim_conflict=True), None
-        return 200, render_unified_login_html(session, claim_conflict=False), None
+            return 403, render_unified_login_html(session, pin_is_set=pin_is_set, claim_conflict=True), None
+        return 200, render_unified_login_html(session, pin_is_set=pin_is_set, claim_conflict=False), None
 
-    def verify_qq(
+    def verify_pin(
         self,
         auth_token: str,
-        qq_input: str,
+        pin_input: str,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any], str | None]:
-        session, err = self._require_ready_session(auth_token, cookie_val, require_qq_verified=False)
+        session, err = self._require_ready_session(auth_token, cookie_val, require_pin_verified=False)
         if err is not None or session is None:
             code, payload = err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
             return code, payload, None
-        candidate = str(qq_input or "").strip()
-        if not candidate:
-            return 400, {"ok": False, "message": "请输入您的 QQ 号"}, None
-        if hmac.compare_digest(candidate, session.user_id):
-            new_claim: str | None = None
-            with self.store._lock:
-                # Re-check claim inside lock to prevent concurrent double-claim race
-                if session.source_is_group and session.claim_id:
-                    incoming = str(cookie_val or "").strip()
-                    if not incoming or not hmac.compare_digest(session.claim_id, incoming):
-                        return (
-                            403,
-                            {
-                                "ok": False,
-                                "claim_conflict": True,
-                                "message": "该群聊登录链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
-                            },
-                            None,
-                        )
-                session.qq_verified = True
-                if session.source_is_group and not session.claim_id:
+        candidate = str(pin_input or "").strip()
+        if not is_valid_pin_format(candidate):
+            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+
+        new_claim: str | None = None
+        pin_created = False
+        with self.store._lock:
+            if session.claim_id:
+                incoming = str(cookie_val or "").strip()
+                if not incoming or not hmac.compare_digest(session.claim_id, incoming):
+                    return (
+                        403,
+                        {
+                            "ok": False,
+                            "claim_conflict": True,
+                            "message": "该登录链接已被通过密码校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新发起登录。",
+                        },
+                        None,
+                    )
+            if not self.pin_store.has_pin(session.user_id):
+                self.pin_store.set_pin(session.user_id, candidate)
+                pin_created = True
+                matched = True
+            else:
+                matched = self.pin_store.verify_pin(session.user_id, candidate)
+
+            if matched:
+                session.pin_verified = True
+                if not session.claim_id:
                     new_claim = secrets.token_urlsafe(18)
                     session.claim_id = new_claim
-            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，请继续完成云游戏登录。"}, new_claim
+            else:
+                session.pin_fail_count += 1
+                exceeded = session.pin_fail_count >= self._max_pin_failures
 
-        with self.store._lock:
-            session.qq_fail_count += 1
-            exceeded = session.qq_fail_count >= self._max_qq_failures
+        if matched:
+            msg = (
+                "4 位安全密码已设置并锁定当前浏览器，请继续完成云游戏登录。"
+                if pin_created
+                else "密码校验通过，请继续完成云游戏登录。"
+            )
+            return 200, {"ok": True, "pin_verified": True, "pin_created": pin_created, "message": msg}, new_claim
+
         if exceeded:
             self.store.revoke(auth_token)
             return (
@@ -681,11 +757,18 @@ class UnifiedLoginWebController:
                 {
                     "ok": False,
                     "expired": True,
-                    "message": "QQ 号校验连续失败过多，本次登录链接已作废，请返回 QQ 重新获取。",
+                    "message": "密码连续输入错误过多，本次登录链接已作废，请返回 QQ 重新获取（忘记密码可发送「cg重置密码」）。",
                 },
                 None,
             )
-        return 403, {"ok": False, "message": "QQ 号与本次登录发起人不匹配，请确认后重试。"}, None
+        return (
+            403,
+            {
+                "ok": False,
+                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+            },
+            None,
+        )
 
     def _check_sms_rate_limit(self, session: UnifiedLoginSession) -> tuple[int, dict[str, Any]] | None:
         now = time.monotonic()
@@ -806,7 +889,7 @@ class UnifiedLoginWebController:
         manual: bool = False,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        session, err = self._require_ready_session(auth_token, cookie_val, require_qq_verified=True)
+        session, err = self._require_ready_session(auth_token, cookie_val, require_pin_verified=True)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
         if session.pending_chat_confirm:
@@ -1113,7 +1196,7 @@ def normalize_game_schema(
         if not isinstance(item, dict):
             continue
         tid = str(item.get("class_name") or item.get("id") or item.get("name") or "").strip()
-        if not tid:
+        if not tid or not is_task_allowed_for_game(gid, tid):
             continue
         label = str(item.get("name_zh") or item.get("display_name") or item.get("name") or tid).strip()
         tasks_list.append(
@@ -1129,7 +1212,7 @@ def normalize_game_schema(
 
     normalized_configs: dict[str, dict[str, Any]] = {}
     for tid, detail in task_configs.items():
-        if not isinstance(detail, dict):
+        if not isinstance(detail, dict) or not is_task_allowed_for_game(gid, tid):
             continue
         raw_fields = detail.get("fields")
         if isinstance(raw_fields, list) and raw_fields:
@@ -1209,6 +1292,23 @@ def _infer_fields_from_dict(
     return fields
 
 
+def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Ensure even previously cached schemas strictly respect the per-game personal task whitelist."""
+    gid = game_id.strip().lower()
+    out = dict(schema)
+    raw_tasks = out.get("tasks")
+    if isinstance(raw_tasks, list):
+        out["tasks"] = [
+            t for t in raw_tasks if isinstance(t, dict) and is_task_allowed_for_game(gid, str(t.get("id") or ""))
+        ]
+    raw_cfgs = out.get("task_configs")
+    if isinstance(raw_cfgs, dict):
+        out["task_configs"] = {
+            tid: cfg for tid, cfg in raw_cfgs.items() if is_task_allowed_for_game(gid, str(tid))
+        }
+    return out
+
+
 class UserTaskConfigWebController:
     """Framework-agnostic handler layer for /api/cloudgameuid/u/config/{token} endpoints."""
 
@@ -1220,16 +1320,18 @@ class UserTaskConfigWebController:
         schedules: CGMGameScheduleStore,
         schema_cache: CGMSchemaCacheStore,
         client_factory: Callable[[], CloudGameManagerClient],
+        pin_store: CGMUserPinStore | Any | None = None,
         auto_daily_sync: AutoDailySyncCallback | None = None,
-        max_qq_failures: int = 5,
+        max_pin_failures: int = 5,
     ) -> None:
         self.store = store
         self.bindings = bindings
         self.schedules = schedules
         self.schema_cache = schema_cache
         self.client_factory = client_factory
+        self.pin_store = pin_store if pin_store is not None else _InMemoryPinStore()
         self.auto_daily_sync = auto_daily_sync
-        self._max_qq_failures = max(1, int(max_qq_failures))
+        self._max_pin_failures = max(1, int(max_pin_failures))
 
     def _check_claim_cookie(
         self,
@@ -1238,8 +1340,6 @@ class UserTaskConfigWebController:
         *,
         require_claimed: bool = False,
     ) -> bool:
-        if not session.source_is_group:
-            return True
         incoming = str(cookie_val or "").strip()
         with self.store._lock:
             if not session.claim_id:
@@ -1251,42 +1351,33 @@ class UserTaskConfigWebController:
         token: str,
         cookie_val: str | None = None,
         *,
-        require_qq_verified: bool = True,
+        require_pin_verified: bool = True,
     ) -> tuple[UserTaskConfigSession | None, tuple[int, dict[str, Any]] | None]:
         sess = self.store.get(token)
         if sess is None:
             return None, (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
-        if sess.source_is_group:
-            incoming = str(cookie_val or "").strip()
-            with self.store._lock:
-                has_claim = bool(sess.claim_id)
-                claim_matches = has_claim and bool(incoming) and hmac.compare_digest(sess.claim_id, incoming)
-                qq_ok = sess.qq_verified
-            if has_claim and not claim_matches:
-                return None, (
-                    403,
-                    {
-                        "ok": False,
-                        "claim_conflict": True,
-                        "message": "该群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
-                    },
-                )
-            if require_qq_verified and (not qq_ok or not has_claim):
-                return None, (
-                    403,
-                    {
-                        "ok": False,
-                        "need_qq_verify": True,
-                        "message": "请先输入本人 QQ 号完成身份确认。",
-                    },
-                )
-        elif require_qq_verified and not sess.qq_verified:
+        incoming = str(cookie_val or "").strip()
+        with self.store._lock:
+            has_claim = bool(sess.claim_id)
+            claim_matches = has_claim and bool(incoming) and hmac.compare_digest(sess.claim_id, incoming)
+            pin_ok = sess.pin_verified
+        if has_claim and not claim_matches:
             return None, (
                 403,
                 {
                     "ok": False,
-                    "need_qq_verify": True,
-                    "message": "请先输入本人 QQ 号完成身份确认。",
+                    "claim_conflict": True,
+                    "message": "该任务配置链接已被通过密码校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
+                },
+            )
+        if require_pin_verified and (not pin_ok or not has_claim):
+            return None, (
+                403,
+                {
+                    "ok": False,
+                    "need_pin_verify": True,
+                    "pin_is_set": self.pin_store.has_pin(sess.user_id),
+                    "message": "请先输入 4 位数字安全密码解锁个人配置。",
                 },
             )
         return sess, None
@@ -1295,48 +1386,65 @@ class UserTaskConfigWebController:
         sess = self.store.get(token)
         if sess is None:
             return 404, render_expired_html("任务配置链接已失效"), None
+        pin_is_set = self.pin_store.has_pin(sess.user_id)
         # Never mint/bind claim_id on GET (prevents QQ link preview crawlers / in-app WebView prefetch lockout)
         if not self._check_claim_cookie(sess, cookie_val, require_claimed=False):
-            return 403, render_user_config_html(sess, claim_conflict=True), None
-        return 200, render_user_config_html(sess, claim_conflict=False), None
+            return 403, render_user_config_html(sess, pin_is_set=pin_is_set, claim_conflict=True), None
+        return 200, render_user_config_html(sess, pin_is_set=pin_is_set, claim_conflict=False), None
 
-    def verify_qq(
+    def verify_pin(
         self,
         token: str,
-        qq_input: str,
+        pin_input: str,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any], str | None]:
-        sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=False)
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=False)
         if err is not None or sess is None:
             code, payload = err or (404, {"ok": False, "expired": True, "message": "配置链接已失效"})
             return code, payload, None
-        candidate = str(qq_input or "").strip()
-        if not candidate:
-            return 400, {"ok": False, "message": "请输入您的 QQ 号"}, None
-        if hmac.compare_digest(candidate, sess.user_id):
-            new_claim: str | None = None
-            with self.store._lock:
-                if sess.source_is_group and sess.claim_id:
-                    incoming = str(cookie_val or "").strip()
-                    if not incoming or not hmac.compare_digest(sess.claim_id, incoming):
-                        return (
-                            403,
-                            {
-                                "ok": False,
-                                "claim_conflict": True,
-                                "message": "该群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
-                            },
-                            None,
-                        )
-                sess.qq_verified = True
-                if sess.source_is_group and not sess.claim_id:
+        candidate = str(pin_input or "").strip()
+        if not is_valid_pin_format(candidate):
+            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+
+        new_claim: str | None = None
+        pin_created = False
+        with self.store._lock:
+            if sess.claim_id:
+                incoming = str(cookie_val or "").strip()
+                if not incoming or not hmac.compare_digest(sess.claim_id, incoming):
+                    return (
+                        403,
+                        {
+                            "ok": False,
+                            "claim_conflict": True,
+                            "message": "该任务配置链接已被通过密码校验的浏览器会话锁定。如非本人操作，请返回 QQ 重新获取。",
+                        },
+                        None,
+                    )
+            if not self.pin_store.has_pin(sess.user_id):
+                self.pin_store.set_pin(sess.user_id, candidate)
+                pin_created = True
+                matched = True
+            else:
+                matched = self.pin_store.verify_pin(sess.user_id, candidate)
+
+            if matched:
+                sess.pin_verified = True
+                if not sess.claim_id:
                     new_claim = secrets.token_urlsafe(18)
                     sess.claim_id = new_claim
-            return 200, {"ok": True, "qq_verified": True, "message": "身份确认通过，正在加载你的任务配置..."}, new_claim
+            else:
+                sess.pin_fail_count += 1
+                exceeded = sess.pin_fail_count >= self._max_pin_failures
 
-        with self.store._lock:
-            sess.qq_fail_count += 1
-            exceeded = sess.qq_fail_count >= self._max_qq_failures
+        if matched:
+            msg = (
+                "4 位安全密码已设置并锁定当前浏览器，正在加载你的任务配置..."
+                if pin_created
+                else "密码校验通过，正在加载你的任务配置..."
+            )
+            return 200, {"ok": True, "pin_verified": True, "pin_created": pin_created, "message": msg}, new_claim
+
         if exceeded:
             self.store.revoke(token)
             return (
@@ -1344,14 +1452,21 @@ class UserTaskConfigWebController:
                 {
                     "ok": False,
                     "expired": True,
-                    "message": "QQ 号校验连续失败过多，本次配置链接已作废，请返回 QQ 重新获取。",
+                    "message": "密码连续输入错误过多，本次配置链接已作废，请返回 QQ 重新获取（忘记密码可发送「cg重置密码」）。",
                 },
                 None,
             )
-        return 403, {"ok": False, "message": "QQ 号与本链接所属用户不匹配，请确认后重试。"}, None
+        return (
+            403,
+            {
+                "ok": False,
+                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+            },
+            None,
+        )
 
     async def get_state(self, token: str, *, cookie_val: str | None = None) -> tuple[int, dict[str, Any]]:
-        sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=True)
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
         if err is not None or sess is None:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
 
@@ -1361,6 +1476,13 @@ class UserTaskConfigWebController:
         games_out: list[dict[str, Any]] = []
         for gid, (accounts, active_alias) in user_games.items():
             sched = schedules_map.get(gid) or self.schedules.get(gid)
+            sanitized_accounts: list[dict[str, Any]] = []
+            for acc in accounts:
+                d = acc.to_dict()
+                d["tasks"] = filter_allowed_tasks(gid, d.get("tasks") or [])
+                d["task_configs"] = filter_allowed_task_configs(gid, d.get("task_configs"))
+                sanitized_accounts.append(d)
+            allowed_defaults = filter_allowed_tasks(gid, sched.default_tasks) or list(sched.default_tasks)
             games_out.append(
                 {
                     "game_id": gid,
@@ -1368,9 +1490,9 @@ class UserTaskConfigWebController:
                     "auto_daily_time": sched.auto_daily_time,
                     "auto_daily_enabled": sched.auto_daily_enabled,
                     "task_timeout_minutes": sched.task_timeout_minutes,
-                    "default_tasks": list(sched.default_tasks),
+                    "default_tasks": allowed_defaults,
                     "active_alias": active_alias,
-                    "accounts": [acc.to_dict() for acc in accounts],
+                    "accounts": sanitized_accounts,
                 }
             )
 
@@ -1393,7 +1515,7 @@ class UserTaskConfigWebController:
         refresh: bool = False,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=True)
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
         if err is not None or sess is None:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
 
@@ -1405,21 +1527,23 @@ class UserTaskConfigWebController:
         if not refresh:
             cached = self.schema_cache.get(gid, allow_stale=False)
             if cached is not None:
-                return 200, {"ok": True, "cached": True, "schema": cached}
+                return 200, {"ok": True, "cached": True, "schema": _filter_cached_schema(gid, cached)}
 
         try:
             client = self.client_factory()
             raw_tasks = await client.list_game_tasks(gid, auto_wake=True)
             workflows = await client.list_game_workflows(gid, auto_wake=False) if gid == "m7a" else []
-            # Fetch detailed config schema for up to 24 tasks
+            # Fetch detailed config schema only for whitelisted tasks
             task_ids: list[str] = []
             raw_items = raw_tasks.get("tasks") if isinstance(raw_tasks, dict) else raw_tasks
             if isinstance(raw_items, list):
-                for item in raw_items[:24]:
+                for item in raw_items:
                     if isinstance(item, dict):
                         tid = str(item.get("class_name") or item.get("id") or item.get("name") or "").strip()
-                        if tid and tid not in task_ids:
+                        if tid and tid not in task_ids and is_task_allowed_for_game(gid, tid):
                             task_ids.append(tid)
+                            if len(task_ids) >= 24:
+                                break
 
             details: dict[str, dict[str, Any]] = {}
             for tid in task_ids:
@@ -1439,7 +1563,7 @@ class UserTaskConfigWebController:
                     "cached": True,
                     "stale": True,
                     "warning": f"无法连接后端实时拉取（{exc.message}），当前展示缓存配置项",
-                    "schema": stale,
+                    "schema": _filter_cached_schema(gid, stale),
                 }
             return 502, {"ok": False, "message": f"拉取游戏任务配置项失败：{exc.message}"}
 
@@ -1450,7 +1574,7 @@ class UserTaskConfigWebController:
         *,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=True)
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
         if err is not None or sess is None:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
 
@@ -1464,7 +1588,14 @@ class UserTaskConfigWebController:
         if raw_tasks is not None:
             if not isinstance(raw_tasks, list):
                 return 400, {"ok": False, "message": "tasks 必须为字符串数组"}
-            tasks = [str(t).strip() for t in raw_tasks if str(t).strip()]
+            cleaned_tasks = [str(t).strip() for t in raw_tasks if str(t).strip()]
+            disallowed = [t for t in cleaned_tasks if not is_task_allowed_for_game(gid, t)]
+            if disallowed:
+                return 400, {
+                    "ok": False,
+                    "message": f"包含不允许配置的非日常/周常任务：{', '.join(disallowed)}",
+                }
+            tasks = filter_allowed_tasks(gid, cleaned_tasks)
 
         raw_task_configs = payload.get("task_configs")
         task_configs: dict[str, dict[str, Any]] | None = None
@@ -1473,8 +1604,9 @@ class UserTaskConfigWebController:
                 return 400, {"ok": False, "message": "task_configs 必须为对象"}
             task_configs = {}
             for tid, cfg in raw_task_configs.items():
-                if str(tid).strip() and isinstance(cfg, dict):
-                    task_configs[str(tid).strip()] = dict(cfg)
+                clean_tid = str(tid).strip()
+                if clean_tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, clean_tid):
+                    task_configs[clean_tid] = dict(cfg)
 
         raw_extra = payload.get("extra_options")
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else None
@@ -1514,7 +1646,7 @@ class UserTaskConfigWebController:
         *,
         cookie_val: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        sess, err = self._require_ready_session(token, cookie_val, require_qq_verified=True)
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
         if err is not None or sess is None:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
 
@@ -1586,12 +1718,12 @@ def register_cgm_user_routes(
         status, html_text, _ = login_controller.get_page(auth_token, _login_cookie(request))
         return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
 
-    @target_app.post(f"{prefix}/api/login/{{auth_token}}/verify-qq")
-    async def _cgm_login_verify_qq(auth_token: str, request: Request) -> JSONResponse:
+    @target_app.post(f"{prefix}/api/login/{{auth_token}}/verify-pin")
+    async def _cgm_login_verify_pin(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data, new_claim = login_controller.verify_qq(
+        status, data, new_claim = login_controller.verify_pin(
             auth_token,
-            str(body.get("qq") or ""),
+            str(body.get("pin") or ""),
             _login_cookie(request),
         )
         resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
@@ -1725,12 +1857,12 @@ def register_cgm_user_routes(
         status, html_text, _ = config_controller.get_page(config_token, _config_cookie(request))
         return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
 
-    @target_app.post(f"{prefix}/api/config/{{config_token}}/verify-qq")
-    async def _cgm_user_config_verify_qq(config_token: str, request: Request) -> JSONResponse:
+    @target_app.post(f"{prefix}/api/config/{{config_token}}/verify-pin")
+    async def _cgm_user_config_verify_pin(config_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data, new_claim = config_controller.verify_qq(
+        status, data, new_claim = config_controller.verify_pin(
             config_token,
-            str(body.get("qq") or ""),
+            str(body.get("pin") or ""),
             _config_cookie(request),
         )
         resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})

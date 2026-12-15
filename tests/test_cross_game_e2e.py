@@ -414,6 +414,11 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(cg_init.parse_cg_command("cg队列", "cg"), (True, "queue", ""))
             self.assertEqual(cg_init.parse_cg_command("cg强停", "cg"), (True, "stop", ""))
+            self.assertEqual(cg_init.parse_cg_command("cg重置密码", "cg"), (True, "reset_pin", ""))
+            self.assertEqual(cg_init.parse_cg_command("cg重设密码", "cg"), (True, "reset_pin", ""))
+            self.assertEqual(cg_init.parse_cg_command("cg忘记密码", "cg"), (True, "reset_pin", ""))
+            self.assertEqual(cg_init.parse_cg_command("云游戏重置密码", "cg"), (True, "reset_pin", ""))
+            self.assertIn("重置密码", cg_init._format_cg_help("cg"))
             self.assertEqual(cg_init.parse_cg_command("云游戏帮助", "cg"), (True, "help", ""))
             self.assertEqual(cg_init.parse_cg_command("云游戏画质不错", "cg"), (False, "", ""))
             self.assertEqual(cg_init.parse_cg_command("云游戏", "cg"), (False, "", ""))

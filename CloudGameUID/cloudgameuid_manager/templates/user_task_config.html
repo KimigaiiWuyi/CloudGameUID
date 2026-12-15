@@ -12,9 +12,10 @@
       --border: #2a3954;
       --text: #e8effa;
       --muted: #93a6c4;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --success: #22c55e;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-border: #60a5fa;
+      --success: #16a34a;
       --warn: #f59e0b;
       --danger: #ef4444;
     }
@@ -58,7 +59,7 @@
     .banner.err { border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); color: #fecaca; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
     label.field-label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
-    select, input[type="text"], input[type="number"], textarea {
+    select, input[type="text"], input[type="password"], input[type="number"], textarea {
       width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
       background: #0d131d; color: var(--text); font-size: 14px; outline: none;
     }
@@ -70,14 +71,22 @@
     }
     input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); cursor: pointer; }
     button {
-      padding: 9px 14px; border-radius: 9px; border: 1px solid transparent;
-      background: var(--primary); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+      padding: 9px 16px; border-radius: 9px; border: 1px solid var(--primary-border);
+      background: var(--primary); color: #ffffff; font-size: 13px; font-weight: 600;
+      cursor: pointer; opacity: 1;
+      box-shadow: 0 2px 10px rgba(37,99,235,.4);
+      transition: background .15s, border-color .15s, box-shadow .15s;
     }
-    button:hover:not(:disabled) { background: var(--primary-hover); }
-    button.secondary { background: var(--card-2); border-color: var(--border); color: var(--text); }
-    button.secondary:hover:not(:disabled) { border-color: var(--primary); }
-    button.danger { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.45); color: #fca5a5; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
+    button:hover:not(:disabled) { background: var(--primary-hover); box-shadow: 0 4px 12px rgba(29,78,216,.5); }
+    button.is-dirty {
+      background: #16a34a; border-color: #4ade80; color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(22,163,74,.28), 0 3px 10px rgba(22,163,74,.45);
+    }
+    button.is-dirty:hover:not(:disabled) { background: #15803d; }
+    button.secondary { background: var(--card-2); border-color: var(--border); color: var(--text); box-shadow: none; }
+    button.secondary:hover:not(:disabled) { border-color: var(--primary-border); }
+    button.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.55); color: #fca5a5; box-shadow: none; }
+    button:disabled { background: #334155; border-color: #475569; color: #94a3b8; box-shadow: none; opacity: .7; cursor: not-allowed; }
     .task-list { display: flex; flex-direction: column; gap: 8px; }
     .task-item {
       border: 1px solid var(--border); border-radius: 10px; background: var(--card-2);
@@ -150,17 +159,18 @@
 
     <div id="claimConflictCard" class="card hidden">
       <div class="banner err">
-        🚫 本群聊任务配置链接已被通过 QQ 校验的浏览器会话锁定，禁止多端同时打开。如非本人操作，请返回 QQ 重新发送配置指令（旧链接将自动作废）。
+        🚫 本任务配置链接已被通过安全密码校验的浏览器会话锁定，禁止多端同时打开。如非本人操作，请返回 QQ 重新发送配置指令（旧链接将自动作废）。
       </div>
     </div>
 
-    <div id="qqGateCard" class="card hidden">
-      <h1 style="font-size:16px;">🛡️ 群聊安全身份确认</h1>
-      <div class="sub" style="margin-bottom:10px;">本链接来自群聊，为防止他人误点修改你的任务配置，请输入本人<b>完整 QQ 号</b>（__MASKED_QQ__）解锁：</div>
+    <div id="pinGateCard" class="card hidden">
+      <h1 id="pinGateTitle" style="font-size:16px;">🔑 4 位数字安全密码</h1>
+      <div id="pinGateDesc" class="sub" style="margin-bottom:10px;">请输入 4 位数字密码解锁个人任务配置：</div>
       <div class="grid-2" style="grid-template-columns:1fr auto;">
-        <input id="qqInput" type="text" inputmode="numeric" placeholder="请输入您的完整 QQ 号" autocomplete="off" />
-        <button id="qqVerifyBtn" type="button">确认身份</button>
+        <input id="pinInput" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="请输入 4 位数字密码" autocomplete="off" />
+        <button id="pinVerifyBtn" type="button">确认</button>
       </div>
+      <div class="sub" style="margin-top:8px;font-size:12px;">忘记密码？在 QQ 发送「cg重置密码」即可无需验证重置，然后重新获取链接设置新密码。</div>
     </div>
 
     <div id="emptyCard" class="card hidden">
@@ -240,6 +250,12 @@
       isDirty = Boolean(dirty);
       const badge = $('dirtyBadge');
       if (badge) badge.classList.toggle('hidden', !isDirty);
+      [$('saveBtn'), $('saveBtnTop')].forEach((btn) => {
+        if (btn) btn.classList.toggle('is-dirty', isDirty);
+      });
+      document.querySelectorAll('.btn-save-inline').forEach((btn) => {
+        btn.classList.toggle('is-dirty', isDirty);
+      });
     }
 
     function showToast(msg, type = '') {
@@ -284,15 +300,15 @@
       try { data = await res.json(); } catch (_) {}
       if (data.expired) {
         $('editorWrap').classList.add('hidden');
-        $('qqGateCard').classList.add('hidden');
+        $('pinGateCard').classList.add('hidden');
         setBanner(data.message || '链接已失效，请返回 QQ 重新获取。', 'err');
       } else if (data.claim_conflict) {
         $('editorWrap').classList.add('hidden');
-        $('qqGateCard').classList.add('hidden');
+        $('pinGateCard').classList.add('hidden');
         $('claimConflictCard').classList.remove('hidden');
-      } else if (data.need_qq_verify) {
+      } else if (data.need_pin_verify) {
         $('editorWrap').classList.add('hidden');
-        $('qqGateCard').classList.remove('hidden');
+        showPinGate(Boolean(data.pin_is_set));
       }
       return { status: res.status, data };
     }
@@ -784,6 +800,7 @@
           bodyActions.className = 'task-body-actions';
           const saveInlineBtn = document.createElement('button');
           saveInlineBtn.type = 'button';
+          saveInlineBtn.className = 'btn-save-inline' + (isDirty ? ' is-dirty' : '');
           saveInlineBtn.textContent = '💾 保存配置';
           saveInlineBtn.onclick = saveCurrentConfig;
           const resetTaskBtn = document.createElement('button');
@@ -922,30 +939,55 @@
       }
     };
 
-    $('qqVerifyBtn').onclick = async () => {
-      const qq = $('qqInput').value.trim();
-      if (!qq) { setBanner('请输入您的完整 QQ 号', 'warn'); return; }
-      const { status, data } = await apiFetch('/verify-qq', {
+    function showPinGate(pinIsSet) {
+      $('pinGateCard').classList.remove('hidden');
+      if (pinIsSet) {
+        $('pinGateTitle').textContent = '🔑 请输入 4 位数字安全密码';
+        $('pinGateDesc').textContent = '请输入你之前设置的 4 位纯数字密码以解锁并锁定当前浏览器会话：';
+        $('pinVerifyBtn').textContent = '验证密码';
+        setBanner('请输入 4 位数字安全密码解锁个人配置。', 'warn');
+      } else {
+        $('pinGateTitle').textContent = '🔑 首次使用 · 设置 4 位数字安全密码';
+        $('pinGateDesc').textContent = '首次打开链接请设置一个 4 位纯数字密码（后续登录与个人任务配置共用此密码）：';
+        $('pinVerifyBtn').textContent = '设置密码并进入';
+        setBanner('首次使用请先设置 4 位数字安全密码。', 'warn');
+      }
+      $('pinInput').focus();
+    }
+
+    async function submitPin() {
+      const pin = $('pinInput').value.trim();
+      if (!/^\d{4}$/.test(pin)) {
+        setBanner('请输入 4 位纯数字密码（例如 1234）', 'warn', true);
+        return;
+      }
+      $('pinVerifyBtn').disabled = true;
+      const { status, data } = await apiFetch('/verify-pin', {
         method: 'POST',
-        body: JSON.stringify({ qq }),
+        body: JSON.stringify({ pin }),
       });
+      $('pinVerifyBtn').disabled = false;
       if (status === 200 && data.ok) {
-        $('qqGateCard').classList.add('hidden');
-        setBanner(data.message || '身份确认通过，正在加载配置...', 'ok');
+        $('pinGateCard').classList.add('hidden');
+        setBanner(data.message || '密码校验通过，正在加载配置...', 'ok', true);
         await loadState();
       } else {
-        setBanner(data.message || 'QQ 号校验失败', 'err');
+        setBanner(data.message || '密码校验失败', 'err', true);
       }
-    };
+    }
+
+    $('pinVerifyBtn').onclick = submitPin;
+    $('pinInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submitPin();
+    });
 
     setInterval(updateCountdown, 1000);
     updateCountdown();
     if (BOOT.claim_conflict) {
       $('claimConflictCard').classList.remove('hidden');
       setBanner('链接已被其他浏览器会话锁定。', 'err');
-    } else if (BOOT.source_is_group && !BOOT.qq_verified) {
-      $('qqGateCard').classList.remove('hidden');
-      setBanner('请先输入本人 QQ 号确认身份。', 'warn');
+    } else if (!BOOT.pin_verified) {
+      showPinGate(Boolean(BOOT.pin_is_set));
     } else {
       loadState();
     }

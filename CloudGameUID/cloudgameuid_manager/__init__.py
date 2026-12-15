@@ -14,6 +14,7 @@ from gsuid_core.sv import SV
 from .admin_api import CGMAdminController, register_cgm_admin_page_and_api
 from .bindings import CGMBindingStore, CGMBoundAccount
 from .client import CGMClientError, CloudGameManagerClient, close_cgm_http_clients
+from .pins import CGMUserPinStore
 from .schedules import (
     SUPPORTED_GAME_IDS,
     CGMGameScheduleStore,
@@ -44,6 +45,7 @@ from ..cloudgameuid_config.cg_config import (
 )
 from ..utils.resource.RESOURCE_PATH import (
     CGM_BINDINGS_PATH,
+    CGM_PINS_PATH,
     CGM_SCHEDULES_PATH,
     CGM_SCHEMA_CACHE_PATH,
     TEMP_PATH,
@@ -65,6 +67,7 @@ except ImportError:  # pragma: no cover
 _BINDING_STORE = CGMBindingStore(CGM_BINDINGS_PATH)
 _SCHEDULE_STORE = CGMGameScheduleStore(CGM_SCHEDULES_PATH)
 _SCHEMA_CACHE = CGMSchemaCacheStore(CGM_SCHEMA_CACHE_PATH, ttl_seconds=300.0)
+_PIN_STORE = CGMUserPinStore(CGM_PINS_PATH)
 _SESSION_MANAGER = CGMSessionManager(
     bindings=_BINDING_STORE,
     schedules=_SCHEDULE_STORE,
@@ -240,13 +243,14 @@ def sync_all_game_schedules() -> None:
 
 # ── Web Controllers & Route Registration ──
 
-_LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE)
+_LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE, pin_store=_PIN_STORE)
 _CONFIG_CONTROLLER = UserTaskConfigWebController(
     store=CGM_CONFIG_STORE,
     bindings=_BINDING_STORE,
     schedules=_SCHEDULE_STORE,
     schema_cache=_SCHEMA_CACHE,
     client_factory=_build_client,
+    pin_store=_PIN_STORE,
     auto_daily_sync=_sync_auto_daily_from_web,
 )
 _ADMIN_CONTROLLER = CGMAdminController(
@@ -318,6 +322,10 @@ _GAME_USER_SUBCOMMANDS: dict[str, str] = {
     "取消": "cancel_queue",
     "截图": "screenshot",
     "screenshot": "screenshot",
+    "重置密码": "reset_pin",
+    "重设密码": "reset_pin",
+    "忘记密码": "reset_pin",
+    "resetpin": "reset_pin",
 }
 
 _GAME_ADMIN_SUBCOMMANDS: dict[str, str] = {
@@ -399,6 +407,7 @@ def _format_game_help(game_id: str) -> str:
             f"• {cmd}运行[序号/别名] / {cmd}单任务<任务名>[ 别名]：按个人配置提交至全局共享队列执行",
             f"• {cmd}开启自动每日[别名] / {cmd}关闭自动每日[别名] / {cmd}自动每日列表：自动每日（{daily_text}，超时 {sched.task_timeout_minutes} 分钟）",
             f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队 / {cmd}截图：查看队列、停止或查看实时画面",
+            f"• {cmd}重置密码 / cg重置密码：无需验证直接重置你的 4 位网页安全密码",
             f"• [仅主人] {cmd}立即自动每日 / {cmd}日志[条数]：手动触发自动每日或查看日志",
         ]
     )
@@ -448,6 +457,25 @@ async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None
     await bot.send(msg)
 
 
+def reset_user_pin(user_id: str, cmd_hint: str = "cg") -> str:
+    """Verification-free reset of a user's 4-digit web PIN and revocation of active web links."""
+    uid = str(user_id)
+    existed = _PIN_STORE.reset_pin(uid)
+    revoked_login = CGM_LOGIN_STORE.revoke_for_user(uid)
+    revoked_config = CGM_CONFIG_STORE.revoke_for_user(uid)
+    revoked_total = revoked_login + revoked_config
+    extra = f"（已自动作废 {revoked_total} 条进行中的旧网页链接）" if revoked_total else ""
+    if existed:
+        return (
+            f"✅ 已重置你的 4 位网页安全密码{extra}。\n"
+            f"请重新发送登录或任务配置指令（如 {cmd_hint}登录 / {cmd_hint}配置）打开新链接并设置新的 4 位数字密码。"
+        )
+    return (
+        f"ℹ️ 你当前尚未设置 4 位网页安全密码{extra}。\n"
+        f"发送登录或任务配置指令（如 {cmd_hint}登录 / {cmd_hint}配置）打开链接时即可直接设置新的 4 位数字密码。"
+    )
+
+
 async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, rest: str) -> None:
     gid = game_id.strip().lower()
     sched = _SCHEDULE_STORE.get(gid)
@@ -458,6 +486,10 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
 
     if action == "help":
         await bot.send(_format_game_help(gid))
+        return
+
+    if action == "reset_pin":
+        await bot.send(reset_user_pin(user_id, cmd_hint=cmd))
         return
 
     if action == "task_config_web":
@@ -717,6 +749,10 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
     """Handle CloudGameManager-backed unified `cg` commands; returns True if handled."""
     user_id = str(ev.user_id)
     user_pm = getattr(ev, "user_pm", 6)
+
+    if action == "reset_pin":
+        await bot.send(reset_user_pin(user_id, cmd_hint=cmd))
+        return True
 
     if action == "confirm":
         code = rest.strip()

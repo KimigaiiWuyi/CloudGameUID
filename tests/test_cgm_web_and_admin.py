@@ -79,6 +79,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 "CloudGameUID/cloudgameuid_manager/schedules.py",
                 "CloudGameUID/cloudgameuid_manager/bindings.py",
                 "CloudGameUID/cloudgameuid_manager/client.py",
+                "CloudGameUID/cloudgameuid_manager/pins.py",
                 "CloudGameUID/cloudgameuid_manager/user_web.py",
             ],
             {"httpx": _httpx_stub()},
@@ -86,9 +87,10 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.schedules_mod = self.loaded["CloudGameUID/cloudgameuid_manager/schedules.py"]
         self.bindings_mod = self.loaded["CloudGameUID/cloudgameuid_manager/bindings.py"]
         self.client_mod = self.loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+        self.pins_mod = self.loaded["CloudGameUID/cloudgameuid_manager/pins.py"]
         self.user_web_mod = self.loaded["CloudGameUID/cloudgameuid_manager/user_web.py"]
 
-    async def test_group_login_claim_cookie_qq_gate_and_rate_limits(self) -> None:
+    async def test_group_login_claim_cookie_pin_gate_and_rate_limits(self) -> None:
         def handler(method: str, path: str, body: Any, params: dict, headers: dict):
             _ = method, body, params, headers
             if path.endswith("/login/code/send"):
@@ -99,85 +101,142 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 return _FakeResponse(200, {"success": True, "data": {"logged_in": False, "stage": "need_login"}})
             return _FakeResponse(200, {"success": True, "data": {}})
 
-        client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
-        store = self.user_web_mod.UnifiedLoginSessionStore()
-        ctrl = self.user_web_mod.UnifiedLoginWebController(
-            store,
-            sms_cooldown_seconds=60.0,
-            max_sms_sends=2,
-            max_verify_failures=2,
-            max_qq_failures=3,
-        )
-        sess = store.create(
-            game_id="okww",
-            game_label="鸣潮 (OK-WW)",
-            user_id="123456789",
-            alias="大号",
-            account_tag="okww_123456789_main",
-            cgm_task_id="t1",
-            client=client,
-            login_modes=["phone_sms", "captcha"],
-            source_is_group=True,
-            require_chat_confirm=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_path = Path(tmp) / "cgm_user_pins.json"
+            pin_store = self.pins_mod.CGMUserPinStore(pin_path)
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            store = self.user_web_mod.UnifiedLoginSessionStore()
+            ctrl = self.user_web_mod.UnifiedLoginWebController(
+                store,
+                pin_store=pin_store,
+                sms_cooldown_seconds=60.0,
+                max_sms_sends=2,
+                max_verify_failures=2,
+                max_pin_failures=3,
+            )
+            sess = store.create(
+                game_id="okww",
+                game_label="鸣潮 (OK-WW)",
+                user_id="123456789",
+                alias="大号",
+                account_tag="okww_123456789_main",
+                cgm_task_id="t1",
+                client=client,
+                login_modes=["phone_sms", "captcha"],
+                source_is_group=True,
+                require_chat_confirm=False,
+            )
 
-        # Multiple crawler/preview GETs MUST NOT claim or lock the group session!
-        for _ in range(3):
-            status_crawler, html_crawler, claim_crawler = ctrl.get_page(sess.token, None)
-            self.assertEqual(status_crawler, 200)
-            self.assertIsNone(claim_crawler)
+            # Multiple crawler/preview GETs MUST NOT claim or lock the session!
+            for _ in range(3):
+                status_crawler, html_crawler, claim_crawler = ctrl.get_page(sess.token, None)
+                self.assertEqual(status_crawler, 200)
+                self.assertIsNone(claim_crawler)
+                self.assertEqual(sess.claim_id, "")
+                self.assertIn("12***89", html_crawler)
+                self.assertIn('"pin_is_set": false', html_crawler)
+
+            # API blocked before PIN verification
+            st_pre, body_pre = await ctrl.get_status(sess.token, cookie_val=None)
+            self.assertEqual(st_pre, 403)
+            self.assertTrue(body_pre.get("need_pin_verify"))
+
+            # Invalid PIN format rejected with 400 and does NOT claim session
+            st_fmt, _, claim_fmt = ctrl.verify_pin(sess.token, "12ab", cookie_val=None)
+            self.assertEqual(st_fmt, 400)
+            self.assertIsNone(claim_fmt)
             self.assertEqual(sess.claim_id, "")
-            self.assertIn("12***89", html_crawler)
 
-        # API blocked before QQ verification (even without claim cookie yet)
-        st_pre, body_pre = await ctrl.get_status(sess.token, cookie_val=None)
-        self.assertEqual(st_pre, 403)
-        self.assertTrue(body_pre.get("need_qq_verify"))
+            # First-time 4-digit PIN sets salted hash, unlocks AND mints browser claim cookie
+            st_ok, body_ok, claim1 = ctrl.verify_pin(sess.token, "2468", cookie_val=None)
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(body_ok.get("pin_verified"))
+            self.assertTrue(body_ok.get("pin_created"))
+            self.assertIsNotNone(claim1)
+            self.assertEqual(sess.claim_id, claim1)
 
-        # Wrong QQ fails and still does not claim session
-        st_bad, _, claim_bad = ctrl.verify_qq(sess.token, "999999999", cookie_val=None)
-        self.assertEqual(st_bad, 403)
-        self.assertIsNone(claim_bad)
-        self.assertEqual(sess.claim_id, "")
+            # Plaintext PIN MUST NOT appear anywhere on disk; fresh store verifies hash
+            raw_pin_file = pin_path.read_text(encoding="utf-8")
+            self.assertNotIn("2468", raw_pin_file)
+            self.assertIn("pbkdf2_hmac_sha256", raw_pin_file)
+            reloaded_pins = self.pins_mod.CGMUserPinStore(pin_path)
+            self.assertTrue(reloaded_pins.verify_pin("123456789", "2468"))
+            self.assertFalse(reloaded_pins.verify_pin("123456789", "0000"))
 
-        # Right QQ unlocks AND mints browser claim cookie
-        st_ok, body_ok, claim1 = ctrl.verify_qq(sess.token, "123456789", cookie_val=None)
-        self.assertEqual(st_ok, 200)
-        self.assertTrue(body_ok.get("qq_verified"))
-        self.assertIsNotNone(claim1)
-        self.assertEqual(sess.claim_id, claim1)
+            # Verified browser can refresh GET with its cookie
+            status_ref, _, claim_ref = ctrl.get_page(sess.token, claim1)
+            self.assertEqual(status_ref, 200)
+            self.assertIsNone(claim_ref)
 
-        # Verified browser can refresh GET with its cookie
-        status_ref, _, claim_ref = ctrl.get_page(sess.token, claim1)
-        self.assertEqual(status_ref, 200)
-        self.assertIsNone(claim_ref)
+            # Second browser without cookie (or wrong cookie) is now blocked with 403 claim_conflict
+            status2, _, claim2 = ctrl.get_page(sess.token, None)
+            self.assertEqual(status2, 403)
+            self.assertIsNone(claim2)
+            st_hijack_pin, body_hijack_pin, claim_hijack = ctrl.verify_pin(sess.token, "2468", cookie_val="wrong")
+            self.assertEqual(st_hijack_pin, 403)
+            self.assertTrue(body_hijack_pin.get("claim_conflict"))
+            self.assertIsNone(claim_hijack)
+            st_hijack_api, body_hijack_api = await ctrl.get_status(sess.token, cookie_val=None)
+            self.assertEqual(st_hijack_api, 403)
+            self.assertTrue(body_hijack_api.get("claim_conflict"))
 
-        # Second browser without cookie (or wrong cookie) is now blocked with 403 claim_conflict
-        status2, _, claim2 = ctrl.get_page(sess.token, None)
-        self.assertEqual(status2, 403)
-        self.assertIsNone(claim2)
-        st_hijack_qq, body_hijack_qq, claim_hijack = ctrl.verify_qq(sess.token, "123456789", cookie_val="wrong")
-        self.assertEqual(st_hijack_qq, 403)
-        self.assertTrue(body_hijack_qq.get("claim_conflict"))
-        self.assertIsNone(claim_hijack)
-        st_hijack_api, body_hijack_api = await ctrl.get_status(sess.token, cookie_val=None)
-        self.assertEqual(st_hijack_api, 403)
-        self.assertTrue(body_hijack_api.get("claim_conflict"))
+            # SMS rate limit
+            st_sms1, _ = await ctrl.login_code_send(sess.token, cookie_val=claim1)
+            self.assertEqual(st_sms1, 200)
+            st_sms2, body_sms2 = await ctrl.login_code_send(sess.token, cookie_val=claim1)
+            self.assertEqual(st_sms2, 429)
+            self.assertGreater(body_sms2.get("sms_countdown", 0), 0)
 
-        # SMS rate limit
-        st_sms1, _ = await ctrl.login_code_send(sess.token, cookie_val=claim1)
-        self.assertEqual(st_sms1, 200)
-        st_sms2, body_sms2 = await ctrl.login_code_send(sess.token, cookie_val=claim1)
-        self.assertEqual(st_sms2, 429)
-        self.assertGreater(body_sms2.get("sms_countdown", 0), 0)
+            # Verify failure lockout revokes token on 2nd failure
+            st_sub1, _ = await ctrl.login_submit(sess.token, cookie_val=claim1)
+            self.assertEqual(st_sub1, 400)
+            st_sub2, body_sub2 = await ctrl.login_submit(sess.token, cookie_val=claim1)
+            self.assertEqual(st_sub2, 429)
+            self.assertTrue(body_sub2.get("expired"))
+            self.assertIsNone(store.get(sess.token))
 
-        # Verify failure lockout revokes token on 2nd failure
-        st_sub1, _ = await ctrl.login_submit(sess.token, cookie_val=claim1)
-        self.assertEqual(st_sub1, 400)
-        st_sub2, body_sub2 = await ctrl.login_submit(sess.token, cookie_val=claim1)
-        self.assertEqual(st_sub2, 429)
-        self.assertTrue(body_sub2.get("expired"))
-        self.assertIsNone(store.get(sess.token))
+            # Second session (PIN already set): wrong PIN fails and locks out at max_pin_failures=3
+            sess2 = store.create(
+                game_id="okww",
+                game_label="鸣潮 (OK-WW)",
+                user_id="123456789",
+                alias="大号",
+                account_tag="okww_123456789_main",
+                cgm_task_id="t2",
+                client=client,
+                login_modes=["phone_sms", "captcha"],
+                source_is_group=True,
+            )
+            st_p2, html_p2, _ = ctrl.get_page(sess2.token, None)
+            self.assertEqual(st_p2, 200)
+            self.assertIn('"pin_is_set": true', html_p2)
+            for expected_code in (403, 403, 429):
+                st_w, body_w, claim_w = ctrl.verify_pin(sess2.token, "9999", cookie_val=None)
+                self.assertEqual(st_w, expected_code)
+                self.assertIsNone(claim_w)
+                if expected_code == 429:
+                    self.assertTrue(body_w.get("expired"))
+            self.assertIsNone(store.get(sess2.token))
+
+            # Verification-free reset clears PIN so next session can set a brand-new 4-digit PIN
+            self.assertTrue(pin_store.reset_pin("123456789"))
+            self.assertFalse(pin_store.has_pin("123456789"))
+            sess3 = store.create(
+                game_id="okww",
+                game_label="鸣潮 (OK-WW)",
+                user_id="123456789",
+                alias="大号",
+                account_tag="okww_123456789_main",
+                cgm_task_id="t3",
+                client=client,
+                login_modes=["phone_sms", "captcha"],
+                source_is_group=False,
+            )
+            st_reset_ok, body_reset_ok, claim3 = ctrl.verify_pin(sess3.token, "1357", cookie_val=None)
+            self.assertEqual(st_reset_ok, 200)
+            self.assertTrue(body_reset_ok.get("pin_created"))
+            self.assertIsNotNone(claim3)
+            self.assertTrue(self.pins_mod.CGMUserPinStore(pin_path).verify_pin("123456789", "1357"))
 
     async def test_user_task_config_controller_isolation_both_schemas_and_save(self) -> None:
         def handler(method: str, path: str, body: Any, params: dict, headers: dict):
@@ -186,7 +245,17 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(params.get("auto_wake"), "true")
                 return _FakeResponse(
                     200,
-                    {"success": True, "data": [{"class_name": "DailyTask", "name": "每日任务"}]},
+                    {
+                        "success": True,
+                        "data": [
+                            {"class_name": "DailyTask", "name": "每日任务"},
+                            {"class_name": "FarmEchoTask", "name": "副本刷4c声骸"},
+                            {"class_name": "NightmareNestTask", "name": "噩梦巢穴任务"},
+                            {"class_name": "GardenTask", "name": "自动周常乐园"},
+                            {"class_name": "TacetTask", "name": "无音区"},
+                            {"class_name": "MergeEchoTask", "name": "合成声骸"},
+                        ],
+                    },
                 )
             if path == "/api/games/okww/api/tasks/DailyTask/config":
                 return _FakeResponse(
@@ -209,7 +278,13 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "success": True,
                         "data": {
-                            "tasks": [{"id": "one_dragon", "name": "一条龙"}],
+                            "tasks": [
+                                {"id": "one_dragon", "name": "一条龙"},
+                                {"id": "one_dragon:日常", "name": "一条龙(日常)"},
+                                {"id": "claim_daily_rewards", "name": "领取每日奖励"},
+                                {"id": "auto_domain", "name": "自动秘境"},
+                                {"id": "auto_fishing", "name": "自动钓鱼"},
+                            ],
                             "one_dragon_configs": ["方案A", "方案B"],
                             "plans": [{"id": "p1", "name": "日常计划"}],
                         },
@@ -229,6 +304,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
             schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
             cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            pin_store = self.pins_mod.CGMUserPinStore(Path(tmp) / "pins.json")
+            pin_store.set_pin("10001", "8899")
             cfg_store = self.user_web_mod.UserTaskConfigSessionStore()
 
             bindings.bind_account("okww", "10001", "鸣潮1", "okww_10001_1", session_valid=True)
@@ -248,8 +325,9 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 schedules=schedules,
                 schema_cache=cache,
                 client_factory=lambda: client,
+                pin_store=pin_store,
                 auto_daily_sync=_on_auto_daily_sync,
-                max_qq_failures=2,
+                max_pin_failures=2,
             )
             sess = cfg_store.create(
                 user_id="10001",
@@ -259,25 +337,26 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 origin_event=origin_ev,
             )
 
-            # Group config link: crawler/preview GETs MUST NOT claim or lock out the user
+            # Config link: crawler/preview GETs MUST NOT claim or lock out the user
             for _ in range(3):
                 st_p1, html_p1, cfg_claim_get = ctrl.get_page(sess.token, None)
                 self.assertEqual(st_p1, 200)
                 self.assertIsNone(cfg_claim_get)
                 self.assertEqual(sess.claim_id, "")
                 self.assertIn("1***1", html_p1)
+                self.assertIn('"pin_is_set": true', html_p1)
 
-            # Blocked before QQ verify
+            # Blocked before PIN verify
             st_pre, body_pre = await ctrl.get_state(sess.token, cookie_val=None)
             self.assertEqual(st_pre, 403)
-            self.assertTrue(body_pre.get("need_qq_verify"))
+            self.assertTrue(body_pre.get("need_pin_verify"))
 
-            # Wrong QQ fails without claiming; right QQ unlocks AND mints claim cookie
-            st_bad_qq, _, bad_claim = ctrl.verify_qq(sess.token, "20002", cookie_val=None)
-            self.assertEqual(st_bad_qq, 403)
+            # Wrong PIN fails without claiming; right PIN unlocks AND mints claim cookie
+            st_bad_pin, _, bad_claim = ctrl.verify_pin(sess.token, "1111", cookie_val=None)
+            self.assertEqual(st_bad_pin, 403)
             self.assertIsNone(bad_claim)
-            st_good_qq, _, cfg_claim = ctrl.verify_qq(sess.token, "10001", cookie_val=None)
-            self.assertEqual(st_good_qq, 200)
+            st_good_pin, _, cfg_claim = ctrl.verify_pin(sess.token, "8899", cookie_val=None)
+            self.assertEqual(st_good_pin, 200)
             self.assertIsNotNone(cfg_claim)
 
             # Verified browser can reload GET with cookie; another browser without cookie gets 403 claim_conflict
@@ -297,19 +376,32 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("okww_10001_1", all_tags)
             self.assertNotIn("okww_20002_1", all_tags)
 
-            # Fetch OK-WW schema (fields[] mode)
+            # Fetch OK-WW schema: strictly whitelisted to the 4 allowed tasks (TacetTask/MergeEchoTask stripped!)
             st_okww, okww_schema = await ctrl.get_game_schema(sess.token, "okww", refresh=True, cookie_val=cfg_claim)
             self.assertEqual(st_okww, 200)
+            okww_ids = [t["id"] for t in okww_schema["schema"]["tasks"]]
+            self.assertEqual(okww_ids, ["DailyTask", "FarmEchoTask", "NightmareNestTask", "GardenTask"])
             fields = okww_schema["schema"]["task_configs"]["DailyTask"]["fields"]
             exit_field = next(f for f in fields if f["key"] == "Exit After Task")
             self.assertTrue(exit_field["locked"])
 
-            # Fetch BGI schema (json_kv mode + one_dragon_configs + plans)
+            # Fetch BGI schema: keeps one_dragon, one_dragon:*, claim_daily_rewards; strips auto_domain/auto_fishing
             st_bgi, bgi_schema = await ctrl.get_game_schema(sess.token, "bgi", refresh=True, cookie_val=cfg_claim)
             self.assertEqual(st_bgi, 200)
+            bgi_ids = [t["id"] for t in bgi_schema["schema"]["tasks"]]
+            self.assertEqual(bgi_ids, ["one_dragon", "one_dragon:日常", "claim_daily_rewards"])
             self.assertEqual(bgi_schema["schema"]["one_dragon_configs"], ["方案A", "方案B"])
             bgi_fields = bgi_schema["schema"]["task_configs"]["one_dragon"]["fields"]
             self.assertEqual({f["key"] for f in bgi_fields}, {"RoundNum", "Enable"})
+
+            # Disallowed task rejected on PUT /account with HTTP 400
+            st_forbid, body_forbid = await ctrl.save_account_config(
+                sess.token,
+                {"game_id": "okww", "account_tag": "okww_10001_1", "tasks": ["DailyTask", "TacetTask"]},
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_forbid, 400)
+            self.assertIn("TacetTask", body_forbid["message"])
 
             # Cannot mutate another user's account
             st_cross, _ = await ctrl.save_account_config(
@@ -413,7 +505,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 hints = typing.get_type_hints(fn, fn.__globals__)
                 self.assertIsInstance(hints, dict, f"Failed type hints on {method} {path}")
 
-            # Route-level verification of deferred cookie setting on POST /verify-qq (HTTP & HTTPS proxy)
+            # Route-level verification of deferred cookie setting on POST /verify-pin (HTTP & HTTPS proxy)
             route_map = {(m, p): fn for m, p, fn in registered_user_routes}
             login_sess = login_ctrl.store.create(
                 game_id="okww",
@@ -443,9 +535,9 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     return self._body
 
             login_get = route_map[("GET", "/api/cloudgameuid/u/login/{auth_token}")]
-            login_verify = route_map[("POST", "/api/cloudgameuid/u/api/login/{auth_token}/verify-qq")]
+            login_verify = route_map[("POST", "/api/cloudgameuid/u/api/login/{auth_token}/verify-pin")]
             cfg_get = route_map[("GET", "/api/cloudgameuid/u/config/{config_token}")]
-            cfg_verify = route_map[("POST", "/api/cloudgameuid/u/api/config/{config_token}/verify-qq")]
+            cfg_verify = route_map[("POST", "/api/cloudgameuid/u/api/config/{config_token}/verify-pin")]
 
             # 1) Multiple crawler GETs must NOT set any cookie or lock the session
             for _ in range(2):
@@ -457,10 +549,10 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_c.status_code, 200)
                 self.assertEqual(r_c._cookies, {})
 
-            # 2) POST /verify-qq mints HttpOnly claim cookie with dynamic secure flag (HTTPS proxy -> True, HTTP -> False)
+            # 2) POST /verify-pin sets first-time 4-digit PIN & mints HttpOnly claim cookie (HTTPS -> secure=True, HTTP -> False)
             r_lv = await login_verify(
                 login_sess.token,
-                _MockRouteRequest(body={"qq": "555666"}, scheme="http", xfp="https"),
+                _MockRouteRequest(body={"pin": "4321"}, scheme="http", xfp="https"),
             )
             self.assertEqual(r_lv.status_code, 200)
             l_cookie = r_lv._cookies.get(self.user_web_mod.LOGIN_CLAIM_COOKIE)
@@ -472,7 +564,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
 
             r_cv = await cfg_verify(
                 cfg_sess.token,
-                _MockRouteRequest(body={"qq": "555666"}, scheme="http"),
+                _MockRouteRequest(body={"pin": "4321"}, scheme="http"),
             )
             self.assertEqual(r_cv.status_code, 200)
             c_cookie = r_cv._cookies.get(self.user_web_mod.CONFIG_CLAIM_COOKIE)
@@ -497,6 +589,124 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 _MockRouteRequest(cookies={self.user_web_mod.CONFIG_CLAIM_COOKIE: c_cookie["value"]}),
             )
             self.assertEqual(r_c_same.status_code, 200)
+
+            # CSS & template sanity: high-contrast primary buttons & zero leftover QQ verification UI
+            admin_css = (static_dir / "app.css").read_text(encoding="utf-8")
+            self.assertIn("#2563eb", admin_css)
+            self.assertNotIn("hsl(var(--primary", admin_css)
+            for tpl_name in ("unified_login.html", "user_task_config.html"):
+                tpl = (ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / tpl_name).read_text(encoding="utf-8")
+                self.assertIn("/verify-pin", tpl)
+                self.assertIn("cg重置密码", tpl)
+                self.assertIn("#2563eb", tpl)
+                self.assertNotIn("/verify-qq", tpl)
+                self.assertNotIn("qqGateCard", tpl)
+
+    def test_personal_task_whitelist_enforced_for_all_five_games(self) -> None:
+        is_allowed = self.schedules_mod.is_task_allowed_for_game
+        normalize = self.user_web_mod.normalize_game_schema
+
+        cases = [
+            (
+                "okww",
+                ["DailyTask", "FarmEchoTask", "NightmareNestTask", "GardenTask"],
+                ["TacetTask", "ForgeryTask", "SimulationTask", "CultivationTask", "MergeEchoTask", "GalGameTask"],
+            ),
+            (
+                "m7a",
+                [
+                    "main",
+                    "routine",
+                    "daily",
+                    "power",
+                    "universe",
+                    "divergent",
+                    "currencywars",
+                    "unknowable",
+                    "forgottenhall",
+                    "purefiction",
+                    "apocalyptic",
+                ],
+                [
+                    "divergentloop",
+                    "divergenttemp",
+                    "currencywarsloop",
+                    "currencywarstemp",
+                    "unknowabletemp",
+                    "fight",
+                    "redemption",
+                    "kitchen",
+                    "character_export",
+                    "game",
+                    "notify",
+                    "screen_test",
+                ],
+            ),
+            (
+                "okef",
+                ["DailyTask", "ActivityRewardTask"],
+                ["MailTask", "CraftWeaponTask", "EnvironmentMonitoringPhotoTask", "TestStartGame", "DiagnosisTask", "FarmRelatedTask"],
+            ),
+            (
+                "oknte",
+                ["DailyRoutineTask", "AnomalyPilgrimage"],
+                ["LauncherTask", "FishingTask", "RhythmTask", "VolleyballTask", "DartTask", "AutoHeistTask", "DebugCharTask"],
+            ),
+            (
+                "bgi",
+                ["one_dragon", "one_dragon:日常配置", "claim_daily_rewards"],
+                ["auto_domain", "auto_ley_line_outcrop", "auto_wood", "auto_fishing", "auto_cook", "get_grid_icons"],
+            ),
+        ]
+        for gid, allowed_list, blocked_list in cases:
+            for tid in allowed_list:
+                self.assertTrue(is_allowed(gid, tid), f"{gid} should allow {tid}")
+            for tid in blocked_list:
+                self.assertFalse(is_allowed(gid, tid), f"{gid} should block {tid}")
+            raw_tasks = [{"id": tid, "name": tid} for tid in (*allowed_list, *blocked_list)]
+            raw_cfgs = {tid: {"config": {"k": 1}} for tid in (*allowed_list, *blocked_list)}
+            schema = normalize(gid, raw_tasks, raw_cfgs)
+            self.assertEqual([t["id"] for t in schema["tasks"]], allowed_list)
+            self.assertEqual(set(schema["task_configs"].keys()), set(allowed_list))
+
+        # Legacy binding file containing disallowed tasks is cleanly sanitized on load
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "legacy_b.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "games": {
+                            "okww": {
+                                "users": {
+                                    "10001": {
+                                        "active_alias": "A1",
+                                        "accounts": [
+                                            {
+                                                "game_id": "okww",
+                                                "alias": "A1",
+                                                "account_tag": "okww_10001_a1",
+                                                "bound_at": "2026-01-01T00:00:00+08:00",
+                                                "last_login_at": "2026-01-01T00:00:00+08:00",
+                                                "session_valid": True,
+                                                "tasks": ["TacetTask", "GardenTask", "MergeEchoTask"],
+                                                "task_configs": {
+                                                    "TacetTask": {"a": 1},
+                                                    "GardenTask": {"b": 2},
+                                                },
+                                            }
+                                        ],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            acc = self.bindings_mod.CGMBindingStore(p).resolve_account("okww", "10001", "A1")
+            assert acc is not None
+            self.assertEqual(acc.tasks, ["GardenTask"])
+            self.assertEqual(list(acc.task_configs.keys()), ["GardenTask"])
 
     async def test_admin_controller_hot_reschedule_and_legacy_deprecation_gating(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -628,6 +838,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     "CloudGameUID/cloudgameuid_manager/schedules.py",
                     "CloudGameUID/cloudgameuid_manager/bindings.py",
                     "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/pins.py",
                     "CloudGameUID/cloudgameuid_manager/user_web.py",
                     "CloudGameUID/cloudgameuid_manager/session.py",
                     "CloudGameUID/cloudgameuid_manager/admin_api.py",
@@ -703,6 +914,29 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ok_bad)
             self.assertTrue(err_bad)
             self.assertEqual(reloaded_sched_store.get("oknte").task_timeout_minutes, 50)
+
+            # Verification-free PIN reset clears PIN hash & revokes active user sessions
+            mgr_init._PIN_STORE.set_pin("334455", "7890")
+            s_login = mgr_init.CGM_LOGIN_STORE.create(
+                game_id="okww",
+                game_label="鸣潮",
+                user_id="334455",
+                alias="A1",
+                account_tag="okww_334455_a1",
+                cgm_task_id="t_r1",
+                client=None,  # type: ignore[arg-type]
+                login_modes=["phone_sms"],
+            )
+            s_cfg = mgr_init.CGM_CONFIG_STORE.create(user_id="334455", initial_game_id="okww")
+            reset_msg = mgr_init.reset_user_pin("334455", cmd_hint="cg")
+            self.assertIn("已重置", reset_msg)
+            self.assertFalse(mgr_init._PIN_STORE.has_pin("334455"))
+            self.assertIsNone(mgr_init.CGM_LOGIN_STORE.get(s_login.token))
+            self.assertIsNone(mgr_init.CGM_CONFIG_STORE.get(s_cfg.token))
+
+            # Per-game reset_pin command parser
+            self.assertEqual(mgr_init.parse_game_command("okww重置密码", "okww"), (True, "reset_pin", ""))
+            self.assertEqual(mgr_init.parse_game_command("m7a忘记密码", "m7a"), (True, "reset_pin", ""))
 
             # Natural chat must not match any CGM per-game SV regex
             for sv_name, _, pattern in registered_svs:

@@ -12,7 +12,12 @@ from gsuid_core.logger import logger
 
 from .bindings import CGMBindingStore, CGMBoundAccount, enforce_locked_task_configs
 from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
-from .schedules import DEFAULT_GAME_METADATA, CGMGameScheduleStore
+from .schedules import (
+    DEFAULT_GAME_METADATA,
+    CGMGameScheduleStore,
+    filter_allowed_task_configs,
+    filter_allowed_tasks,
+)
 from .user_web import (
     CGM_LOGIN_STORE,
     CGM_USER_ROUTE_PREFIX,
@@ -98,7 +103,7 @@ class CGMSessionManager:
         """Build CloudGameManager /api/queue/tasks payload including per-user task_config_overrides."""
         gid = game_id.strip().lower()
         overrides = (
-            enforce_locked_task_configs(gid, account.task_configs)
+            enforce_locked_task_configs(gid, filter_allowed_task_configs(gid, account.task_configs))
             if (account is not None and account.task_configs)
             else {}
         )
@@ -118,9 +123,10 @@ class CGMSessionManager:
             desc = f"单任务【{single_task_name}】"
         else:
             kind = "run_tasks"
-            tasks_to_run = (
-                list(account.tasks) if (account is not None and account.tasks) else list(default_tasks)
+            sanitized_user_tasks = (
+                filter_allowed_tasks(gid, account.tasks) if (account is not None and account.tasks) else []
             )
+            tasks_to_run = sanitized_user_tasks if sanitized_user_tasks else list(default_tasks)
             payload = {
                 "tasks": tasks_to_run,
                 "exit_browser_after": True,
@@ -508,7 +514,7 @@ class CGMSessionManager:
                         )
                     return
                 # Also probe backend login status in case user scanned QR without clicking manual check
-                if not login_sess.pending_chat_confirm and login_sess.qq_verified:
+                if not login_sess.pending_chat_confirm and login_sess.pin_verified:
                     with suppress(CGMClientError):
                         resp = await client.login_status(tracked.game_id)
                         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}

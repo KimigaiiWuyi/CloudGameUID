@@ -8,7 +8,11 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from .schedules import DEFAULT_GAME_METADATA
+from .schedules import (
+    DEFAULT_GAME_METADATA,
+    filter_allowed_task_configs,
+    filter_allowed_tasks,
+)
 from ..utils.sender import sanitize_token
 
 
@@ -76,7 +80,7 @@ class CGMBoundAccount:
         auto_daily_order = int(raw_order) if isinstance(raw_order, int) else 0
         raw_tasks = raw.get("tasks")
         tasks = (
-            [str(t).strip() for t in raw_tasks if str(t).strip()]
+            filter_allowed_tasks(gid, [str(t).strip() for t in raw_tasks if str(t).strip()])
             if isinstance(raw_tasks, list)
             else []
         )
@@ -86,6 +90,7 @@ class CGMBoundAccount:
             for tid, cfg in raw_task_configs.items():
                 if str(tid).strip() and isinstance(cfg, dict):
                     task_configs[str(tid).strip()] = deepcopy(cfg)
+        task_configs = filter_allowed_task_configs(gid, task_configs)
         raw_extra = raw.get("extra_options")
         extra_options = deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
         return cls(
@@ -490,10 +495,13 @@ class CGMBindingStore:
                     target.auto_daily_order = 0
 
             if tasks is not None:
-                target.tasks = [str(t).strip() for t in tasks if str(t).strip()]
+                target.tasks = filter_allowed_tasks(gid, [str(t).strip() for t in tasks if str(t).strip()])
 
             if task_configs is not None:
-                target.task_configs = enforce_locked_task_configs(gid, task_configs)
+                target.task_configs = enforce_locked_task_configs(
+                    gid,
+                    filter_allowed_task_configs(gid, task_configs),
+                )
 
             if extra_options is not None:
                 cleaned_extra: dict[str, Any] = {}

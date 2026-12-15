@@ -4,8 +4,10 @@
   --card-bg: hsl(var(--card, 0 0% 100%));
   --border-col: hsl(var(--border, 214 32% 91%));
   --muted-fg: hsl(var(--muted-foreground, 215 16% 47%));
-  --accent: hsl(var(--primary, 221 83% 53%));
-  --accent-fg: hsl(var(--primary-foreground, 210 40% 98%));
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-border: #1d4ed8;
+  --accent-fg: #ffffff;
   --input-bg: hsl(var(--background, 210 20% 98%));
   --subtle-bg: hsl(var(--muted, 210 40% 96%));
 }
@@ -16,8 +18,10 @@ html.dark {
   --card-bg: hsl(var(--card, 222 28% 13%));
   --border-col: hsl(var(--border, 217 24% 22%));
   --muted-fg: hsl(var(--muted-foreground, 215 20% 65%));
-  --accent: hsl(var(--primary, 217 91% 60%));
-  --accent-fg: hsl(var(--primary-foreground, 210 40% 98%));
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-border: #60a5fa;
+  --accent-fg: #ffffff;
   --input-bg: hsl(var(--background, 224 30% 9%));
   --subtle-bg: hsl(var(--muted, 222 25% 17%));
 }
@@ -148,23 +152,43 @@ body {
 }
 
 .btn {
-  padding: 8px 14px;
+  padding: 8px 16px;
   border-radius: 8px;
   border: 1px solid transparent;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  transition: opacity .15s;
+  opacity: 1;
+  transition: background .15s, border-color .15s, box-shadow .15s, transform .08s;
 }
 
-.btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .btn.primary {
   background: var(--accent);
+  border-color: var(--accent-border);
   color: var(--accent-fg);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: #1e40af;
+  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.45);
+}
+
+.btn.primary.is-dirty {
+  background: #16a34a;
+  border-color: #15803d;
+  color: #ffffff;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.28), 0 3px 10px rgba(22, 163, 74, 0.4);
+}
+
+.btn.primary.is-dirty:hover:not(:disabled) {
+  background: #15803d;
+  border-color: #166534;
 }
 
 .btn.secondary {
@@ -173,10 +197,33 @@ body {
   color: var(--fg);
 }
 
+.btn.secondary:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
 .btn.danger {
-  background: rgba(239, 68, 68, 0.14);
-  border-color: rgba(239, 68, 68, 0.4);
-  color: #ef4444;
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #dc2626;
+}
+
+html.dark .btn.danger {
+  color: #f87171;
+}
+
+.btn:disabled {
+  background: #cbd5e1;
+  border-color: #94a3b8;
+  color: #475569;
+  box-shadow: none;
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+html.dark .btn:disabled {
+  background: #334155;
+  border-color: #475569;
+  color: #94a3b8;
 }
 
 .pill {

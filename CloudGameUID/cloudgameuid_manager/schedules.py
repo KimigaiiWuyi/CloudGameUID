@@ -96,6 +96,85 @@ GAME_ALIASES: dict[str, str] = {
     "云原神": "bgi",
 }
 
+# Per-game personal daily/weekly task whitelist (only allowed tasks appear in user config & execute)
+PERSONAL_TASK_WHITELIST: dict[str, tuple[str, ...]] = {
+    "okww": (
+        "DailyTask",
+        "FarmEchoTask",
+        "NightmareNestTask",
+        "GardenTask",
+    ),
+    "m7a": (
+        "main",
+        "routine",
+        "daily",
+        "power",
+        "universe",
+        "divergent",
+        "currencywars",
+        "unknowable",
+        "forgottenhall",
+        "purefiction",
+        "apocalyptic",
+    ),
+    "okef": (
+        "DailyTask",
+        "ActivityRewardTask",
+    ),
+    "oknte": (
+        "DailyRoutineTask",
+        "AnomalyPilgrimage",
+    ),
+    "bgi": (
+        "one_dragon",
+        "claim_daily_rewards",
+    ),
+}
+
+PERSONAL_TASK_PREFIX_WHITELIST: dict[str, tuple[str, ...]] = {
+    "bgi": ("one_dragon:",),
+}
+
+
+def is_task_allowed_for_game(game_id: str, task_id: str) -> bool:
+    """Return True if task_id is permitted in per-user daily/weekly task config for game_id."""
+    gid = str(game_id or "").strip().lower()
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    allowed = PERSONAL_TASK_WHITELIST.get(gid)
+    if allowed is None:
+        return True
+    if tid in allowed:
+        return True
+    prefixes = PERSONAL_TASK_PREFIX_WHITELIST.get(gid, ())
+    return any(tid.startswith(pfx) and len(tid) > len(pfx) for pfx in prefixes)
+
+
+def filter_allowed_tasks(game_id: str, tasks: list[str] | tuple[str, ...]) -> list[str]:
+    """Keep only whitelisted tasks for game_id while preserving order and deduplicating."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tasks or ():
+        tid = str(raw or "").strip()
+        if tid and tid not in seen and is_task_allowed_for_game(game_id, tid):
+            seen.add(tid)
+            out.append(tid)
+    return out
+
+
+def filter_allowed_task_configs(
+    game_id: str,
+    task_configs: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Keep only task_config override entries for whitelisted task IDs."""
+    out: dict[str, dict[str, Any]] = {}
+    for raw_tid, cfg in (task_configs or {}).items():
+        tid = str(raw_tid or "").strip()
+        if tid and isinstance(cfg, dict) and is_task_allowed_for_game(game_id, tid):
+            out[tid] = deepcopy(cfg)
+    return out
+
 
 def parse_hhmm(raw: str, default_hour: int = 5, default_minute: int = 0) -> tuple[int, int]:
     text = str(raw or "").strip()

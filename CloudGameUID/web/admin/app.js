@@ -181,6 +181,9 @@
     schedDirty = Boolean(dirty);
     const badge = $('schedDirtyBadge');
     if (badge) badge.classList.toggle('hidden', !schedDirty);
+    [$('saveSchedBtn'), $('saveSchedBtnTop')].forEach((btn) => {
+      if (btn) btn.classList.toggle('is-dirty', schedDirty);
+    });
   }
 
   function setSchedMsg(msg, kind) {
