@@ -258,6 +258,8 @@ _ADMIN_CONTROLLER = CGMAdminController(
     bindings=_BINDING_STORE,
     client_factory=_build_client,
     on_schedule_changed=sync_game_schedule,
+    login_store=CGM_LOGIN_STORE,
+    config_store=CGM_CONFIG_STORE,
 )
 
 register_cgm_user_routes(

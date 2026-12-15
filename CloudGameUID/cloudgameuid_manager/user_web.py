@@ -296,6 +296,31 @@ class UnifiedLoginSessionStore:
                 self._sessions.pop(tok, None)
             return len(tokens)
 
+    def revoke_for_account(
+        self,
+        user_id: str,
+        *,
+        game_id: str | None = None,
+        account_tag: str | None = None,
+    ) -> int:
+        uid = str(user_id)
+        gid = str(game_id or "").strip().lower()
+        tag = str(account_tag or "").strip().lower()
+        with self._lock:
+            tokens: list[str] = []
+            for tok, s in self._sessions.items():
+                if s.user_id != uid:
+                    continue
+                if tag and s.account_tag.lower() == tag:
+                    tokens.append(tok)
+                elif gid and s.game_id.lower() == gid:
+                    tokens.append(tok)
+                elif not gid and not tag:
+                    tokens.append(tok)
+            for tok in tokens:
+                self._sessions.pop(tok, None)
+            return len(tokens)
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()

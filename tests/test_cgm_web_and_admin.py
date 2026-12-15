@@ -590,7 +590,10 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_c_same.status_code, 200)
 
-            # CSS & template sanity: high-contrast primary buttons, zero Hub CSS-var collisions, zero leftover QQ UI
+            # CSS & JS sanity: zero unsafe innerHTML, high-contrast primary buttons, zero Hub CSS-var collisions
+            admin_js = (static_dir / "app.js").read_text(encoding="utf-8")
+            self.assertNotIn("innerHTML", admin_js, "web/admin/app.js must not use innerHTML")
+
             admin_css = (static_dir / "app.css").read_text(encoding="utf-8")
             self.assertIn("#2563eb", admin_css)
             self.assertNotIn("hsl(var(--primary", admin_css)
@@ -964,6 +967,345 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             for sv_name, _, pattern in registered_svs:
                 for chat in ("你好", "okww好玩吗", "m7a是什么", "bgi攻略", "okef怎么样", "oknte什么时候公测"):
                     self.assertIsNone(re.search(pattern, chat), f"{sv_name} matched chat: {chat}")
+
+    async def test_admin_bound_accounts_and_auto_daily_management(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "CloudGameUID"
+            res_root.mkdir(parents=True, exist_ok=True)
+            registered_admin_routes: list[tuple[str, str, Any]] = []
+            sub_rows: list[dict[str, Any]] = []
+
+            class _FakeSubRow:
+                def __init__(self, row: dict[str, Any]) -> None:
+                    for k, v in row.items():
+                        setattr(self, k, v)
+
+            class _FakeSubscribe:
+                @classmethod
+                async def get_all_data(cls):
+                    return [_FakeSubRow(r) for r in list(sub_rows)]
+
+                @classmethod
+                async def delete_row(cls, **kwargs):
+                    uid = str(kwargs.get("user_id") or "")
+                    task_name = str(kwargs.get("task_name") or "")
+                    sub_uid = kwargs.get("uid")
+                    before = len(sub_rows)
+                    sub_rows[:] = [
+                        r
+                        for r in sub_rows
+                        if not (
+                            str(r.get("user_id") or "") == uid
+                            and str(r.get("task_name") or "") == task_name
+                            and (sub_uid is None or str(r.get("uid") or "") == str(sub_uid))
+                        )
+                    ]
+                    return before - len(sub_rows)
+
+            class _FakeDepends:
+                def __init__(self, dep):
+                    self.dependency = dep
+
+            def _fake_require_admin():
+                return {"role": "admin"}
+
+            class _FakePluginAPI:
+                def __init__(self, plugin=None, *, prefix=None, auth=True, tag=None):
+                    _ = tag
+                    self.prefix = prefix or f"/api/{(plugin or 'plugin').lower()}"
+                    self.auth = auth
+
+                def _reg(self, method, path):
+                    def deco(fn):
+                        registered_admin_routes.append((method, self.prefix + path, fn))
+                        return fn
+
+                    return deco
+
+                def get(self, path):
+                    return self._reg("GET", path)
+
+                def post(self, path):
+                    return self._reg("POST", path)
+
+                def put(self, path):
+                    return self._reg("PUT", path)
+
+                def delete(self, path):
+                    return self._reg("DELETE", path)
+
+            class _DummyField:
+                def __init__(self, title, desc, data=None, **kw):
+                    self.title = title
+                    self.desc = desc
+                    self.data = data
+                    self.kw = kw
+
+            class _DummyStringConfig:
+                def __init__(self, _name, _path, default):
+                    self._default = {k: _DummyField(v.title, v.desc, v.data, **v.kw) for k, v in default.items()}
+
+                def get_config(self, key: str):
+                    return self._default[key]
+
+                def set_config(self, key: str, value):
+                    self._default[key].data = value
+                    return True
+
+            class _FakeSV:
+                def __init__(self, name: str, **kwargs):
+                    self.name = name
+                    self.kwargs = kwargs
+
+                def on_regex(self, pattern: str, **_kw):
+                    def deco(fn):
+                        return fn
+
+                    return deco
+
+            class _FakeScheduler:
+                def add_job(self, *_a, **_kw):
+                    return None
+
+                def remove_job(self, *_a, **_kw):
+                    return None
+
+            stubs = {
+                "httpx": _httpx_stub(),
+                "fastapi": stub_module("fastapi", Depends=_FakeDepends),
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_FakeScheduler()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.data_store": stub_module("gsuid_core.data_store", get_res_path=lambda _name: res_root),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module("gsuid_core.subscribe", Subscribe=_FakeSubscribe, gs_subscribe=object()),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_FakeSV),
+                "gsuid_core.webconsole.app_app": stub_module("gsuid_core.webconsole.app_app", app=None),
+                "gsuid_core.webconsole.web_api": stub_module("gsuid_core.webconsole.web_api", require_admin=_fake_require_admin),
+                "gsuid_core.webconsole.plugin_page": stub_module(
+                    "gsuid_core.webconsole.plugin_page",
+                    PluginAPI=_FakePluginAPI,
+                    register_plugin_page=lambda **_kw: None,
+                    api_ok=lambda data, msg="ok": {"status": 0, "msg": msg, "data": data},
+                    api_fail=lambda msg, status=1: {"status": status, "msg": msg, "data": None},
+                ),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyField,
+                    GsDivider=_DummyField,
+                    GsFloatConfig=_DummyField,
+                    GsIntConfig=_DummyField,
+                    GsListStrConfig=_DummyField,
+                    GsStrConfig=_DummyField,
+                    GsTimeRConfig=_DummyField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_manager/schedules.py",
+                    "CloudGameUID/cloudgameuid_manager/bindings.py",
+                    "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/pins.py",
+                    "CloudGameUID/cloudgameuid_manager/user_web.py",
+                    "CloudGameUID/cloudgameuid_manager/session.py",
+                    "CloudGameUID/cloudgameuid_manager/admin_api.py",
+                    "CloudGameUID/cloudgameuid_manager/__init__.py",
+                ],
+                stubs,
+            )
+
+            mgr_init = loaded["CloudGameUID/cloudgameuid_manager/__init__.py"]
+            bindings = mgr_init._BINDING_STORE
+            route_map = {(m, p): fn for m, p, fn in registered_admin_routes}
+
+            # Verify all 4 new admin endpoints are registered & guarded by Depends(require_admin)
+            expected_routes = [
+                ("GET", "/api/cloudgameuid/admin/accounts"),
+                ("POST", "/api/cloudgameuid/admin/accounts/auto-daily"),
+                ("POST", "/api/cloudgameuid/admin/accounts/remove"),
+                ("POST", "/api/cloudgameuid/admin/subscriptions/remove"),
+            ]
+            import inspect
+
+            for key in expected_routes:
+                self.assertIn(key, route_map, f"Missing admin route {key}")
+                fn = route_map[key]
+                sig = inspect.signature(fn)
+                self.assertIn("_admin", sig.parameters)
+                dep = sig.parameters["_admin"].default
+                self.assertIsInstance(dep, _FakeDepends)
+                self.assertIs(dep.dependency, _fake_require_admin)
+
+            # Seed bindings across 2 games & multiple aliases + an orphan subscription
+            bindings.bind_account("okww", "10001", "大号", "okww_10001_main", set_active=True, session_valid=True)
+            bindings.bind_account("okww", "10001", "小号", "okww_10001_alt", set_active=False, session_valid=True)
+            bindings.bind_account("bgi", "20002", "原神号", "bgi_20002_ys", set_active=True, session_valid=False)
+            bindings.set_auto_daily("okww", "10001", "大号", enabled=True)
+            bindings.set_auto_daily("okww", "10001", "小号", enabled=True)
+
+            sub_rows.extend(
+                [
+                    {
+                        "user_id": "10001",
+                        "task_name": "[云游戏CGM自动每日][okww]okww_10001_main",
+                        "uid": "okww_10001_main",
+                        "user_type": "group",
+                        "group_id": "8888",
+                        "bot_id": "onebot",
+                        "extra_message": "okww:大号",
+                    },
+                    {
+                        "user_id": "99999",
+                        "task_name": "[云游戏CGM自动每日][m7a]m7a_99999_old",
+                        "uid": "m7a_99999_old",
+                        "user_type": "direct",
+                        "group_id": "",
+                        "bot_id": "onebot",
+                        "extra_message": "m7a:旧号",
+                    },
+                ]
+            )
+
+            class _Req:
+                def __init__(self, body: dict[str, Any]) -> None:
+                    self._body = body
+
+                async def json(self) -> Any:
+                    return self._body
+
+            list_fn = route_map[("GET", "/api/cloudgameuid/admin/accounts")]
+            auto_fn = route_map[("POST", "/api/cloudgameuid/admin/accounts/auto-daily")]
+            rm_acc_fn = route_map[("POST", "/api/cloudgameuid/admin/accounts/remove")]
+            rm_sub_fn = route_map[("POST", "/api/cloudgameuid/admin/subscriptions/remove")]
+
+            # 1) GET /admin/accounts (unfiltered & filtered)
+            res_all = await list_fn()
+            self.assertEqual(res_all["status"], 0)
+            data_all = res_all["data"]
+            self.assertEqual(data_all["total_accounts"], 3)
+            self.assertEqual(data_all["auto_daily_accounts"], 2)
+            self.assertEqual(data_all["total_subscriptions"], 2)
+            self.assertEqual(len(data_all["accounts"]), 3)
+            self.assertEqual(len(data_all["orphan_subscriptions"]), 1)
+            self.assertEqual(data_all["orphan_subscriptions"][0]["user_id"], "99999")
+            self.assertEqual(data_all["orphan_subscriptions"][0]["game_id"], "m7a")
+            okww_rows = [a for a in data_all["accounts"] if a["game_id"] == "okww"]
+            self.assertTrue(all(a["subscribe_active"] for a in okww_rows))
+
+            res_filtered = await list_fn(game_id="okww", only_auto_daily=True)
+            self.assertEqual(len(res_filtered["data"]["accounts"]), 2)
+            self.assertEqual(len(res_filtered["data"]["orphan_subscriptions"]), 0)
+
+            # 2) Multi-alias auto-daily disable: disabling 小号 keeps gs_subscribe because 大号 still has auto_daily=True
+            res_off1 = await auto_fn(_Req({"game_id": "okww", "user_id": "10001", "alias": "小号", "enabled": False}))
+            self.assertEqual(res_off1["status"], 0)
+            self.assertFalse(res_off1["data"]["subscribe_deleted"])
+            self.assertTrue(res_off1["data"]["remaining_auto_daily"])
+            self.assertEqual(len(sub_rows), 2)
+
+            # Disabling 大号 (last auto_daily alias) deletes gs_subscribe for (okww, 10001)
+            res_off2 = await auto_fn(_Req({"game_id": "okww", "user_id": "10001", "alias": "大号", "enabled": False}))
+            self.assertEqual(res_off2["status"], 0)
+            self.assertTrue(res_off2["data"]["subscribe_deleted"])
+            self.assertFalse(res_off2["data"]["remaining_auto_daily"])
+            self.assertEqual(len(sub_rows), 1)
+            self.assertEqual(sub_rows[0]["user_id"], "99999")
+
+            # Disk persistence check
+            reloaded = loaded["CloudGameUID/cloudgameuid_manager/bindings.py"].CGMBindingStore(bindings.path)
+            self.assertFalse(reloaded.has_any_auto_daily("okww", "10001"))
+
+            # Re-enabling auto_daily on valid session works and notes missing chat subscribe target
+            res_on1 = await auto_fn(_Req({"game_id": "okww", "user_id": "10001", "alias": "大号", "enabled": True}))
+            self.assertEqual(res_on1["status"], 0)
+            self.assertTrue(res_on1["data"]["auto_daily"])
+            self.assertTrue(res_on1["data"]["needs_chat_resubscribe"])
+
+            # Enabling auto_daily on invalid session is rejected
+            res_on_inv = await auto_fn(_Req({"game_id": "bgi", "user_id": "20002", "alias": "原神号", "enabled": True}))
+            self.assertNotEqual(res_on_inv["status"], 0)
+
+            # 3) Remove active account: promotes remaining alias to active, deletes gs_subscribe, revokes web sessions
+            sub_rows.append(
+                {
+                    "user_id": "10001",
+                    "task_name": "[云游戏CGM自动每日][okww]okww_10001_main",
+                    "uid": "okww_10001_main",
+                    "user_type": "group",
+                    "group_id": "8888",
+                    "bot_id": "onebot",
+                    "extra_message": "okww:大号",
+                }
+            )
+            login_10001 = mgr_init.CGM_LOGIN_STORE.create(
+                game_id="okww",
+                game_label="鸣潮",
+                user_id="10001",
+                alias="大号",
+                account_tag="okww_10001_main",
+                cgm_task_id="t_rm1",
+                client=None,  # type: ignore[arg-type]
+                login_modes=["phone_sms"],
+            )
+            login_other = mgr_init.CGM_LOGIN_STORE.create(
+                game_id="bgi",
+                game_label="原神",
+                user_id="20002",
+                alias="原神号",
+                account_tag="bgi_20002_ys",
+                cgm_task_id="t_rm2",
+                client=None,  # type: ignore[arg-type]
+                login_modes=["qrcode"],
+            )
+            cfg_10001 = mgr_init.CGM_CONFIG_STORE.create(user_id="10001", initial_game_id="okww")
+            cfg_other = mgr_init.CGM_CONFIG_STORE.create(user_id="20002", initial_game_id="bgi")
+
+            res_rm = await rm_acc_fn(_Req({"game_id": "okww", "user_id": "10001", "alias": "大号"}))
+            self.assertEqual(res_rm["status"], 0)
+            self.assertEqual(res_rm["data"]["new_active_alias"], "小号")
+            self.assertEqual(res_rm["data"]["remaining_accounts"], 1)
+            self.assertTrue(res_rm["data"]["subscribe_deleted"])
+            self.assertEqual(res_rm["data"]["revoked_login_sessions"], 1)
+            self.assertEqual(res_rm["data"]["revoked_config_sessions"], 1)
+            self.assertIsNone(mgr_init.CGM_LOGIN_STORE.get(login_10001.token))
+            self.assertIsNone(mgr_init.CGM_CONFIG_STORE.get(cfg_10001.token))
+            self.assertIsNotNone(mgr_init.CGM_LOGIN_STORE.get(login_other.token))
+            self.assertIsNotNone(mgr_init.CGM_CONFIG_STORE.get(cfg_other.token))
+
+            # 4) Remove orphan subscription & multi-account subscription cleanup
+            res_rm_orphan = await rm_sub_fn(_Req({"game_id": "m7a", "user_id": "99999"}))
+            self.assertEqual(res_rm_orphan["status"], 0)
+            self.assertEqual(res_rm_orphan["data"]["deleted_subscriptions"], 1)
+            self.assertEqual(len(sub_rows), 0)
+
+            # Turn on auto_daily on 小号 + add sub row, then remove via /subscriptions/remove
+            bindings.set_auto_daily("okww", "10001", "小号", enabled=True)
+            sub_rows.append(
+                {
+                    "user_id": "10001",
+                    "task_name": "[云游戏CGM自动每日][okww]okww_10001_alt",
+                    "uid": "okww_10001_alt",
+                    "user_type": "direct",
+                    "group_id": "",
+                    "bot_id": "onebot",
+                    "extra_message": "okww:小号",
+                }
+            )
+            res_rm_sub = await rm_sub_fn(_Req({"game_id": "okww", "user_id": "10001"}))
+            self.assertEqual(res_rm_sub["status"], 0)
+            self.assertEqual(res_rm_sub["data"]["disabled_accounts"], ["小号"])
+            self.assertEqual(res_rm_sub["data"]["deleted_subscriptions"], 1)
+            self.assertFalse(bindings.has_any_auto_daily("okww", "10001"))
+            self.assertEqual(len(sub_rows), 0)
 
 
 if __name__ == "__main__":

@@ -606,6 +606,77 @@ class CGMBindingStore:
                     result[str(uid)] = (accounts, active_alias)
             return result
 
+    def list_all_accounts(
+        self,
+        game_id: str | None = None,
+        *,
+        only_auto_daily: bool = False,
+    ) -> list[dict[str, Any]]:
+        target_gid = str(game_id or "").strip().lower()
+        with self._lock:
+            payload = self._read_raw()
+            items: list[dict[str, Any]] = []
+            for raw_gid, bucket in payload.get("games", {}).items():
+                gid = str(raw_gid or "").strip().lower()
+                if not gid or not isinstance(bucket, dict):
+                    continue
+                if target_gid and gid != target_gid:
+                    continue
+                users = bucket.get("users")
+                if not isinstance(users, dict):
+                    continue
+                for raw_uid, entry in users.items():
+                    uid = str(raw_uid)
+                    accounts, active_alias = self._parse_user_entry(gid, entry)
+                    for acc in accounts:
+                        if only_auto_daily and not acc.auto_daily:
+                            continue
+                        items.append(
+                            {
+                                "game_id": gid,
+                                "user_id": uid,
+                                "alias": acc.alias,
+                                "account_tag": acc.account_tag,
+                                "is_active": acc.alias == active_alias,
+                                "auto_daily": acc.auto_daily,
+                                "auto_daily_order": acc.auto_daily_order,
+                                "session_valid": acc.session_valid,
+                                "tasks": list(acc.tasks),
+                                "bound_at": acc.bound_at,
+                                "last_login_at": acc.last_login_at,
+                                "updated_at": acc.last_login_at or acc.bound_at,
+                            }
+                        )
+            items.sort(key=lambda row: (row["game_id"], row["user_id"], row["alias"]))
+            return items
+
+    def has_any_auto_daily(self, game_id: str, user_id: str) -> bool:
+        accounts, _ = self.list_accounts(game_id, user_id)
+        return any(acc.auto_daily for acc in accounts)
+
+    def disable_all_auto_daily(self, game_id: str, user_id: str) -> list[CGMBoundAccount]:
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id)
+        with self._lock:
+            payload = self._read_raw()
+            users = self._game_users_locked(payload, gid)
+            accounts, active_alias = self._parse_user_entry(gid, users.get(uid))
+            if not accounts:
+                return []
+            disabled: list[CGMBoundAccount] = []
+            for acc in accounts:
+                if acc.auto_daily or acc.auto_daily_order:
+                    acc.auto_daily = False
+                    acc.auto_daily_order = 0
+                    disabled.append(acc)
+            if disabled:
+                users[uid] = {
+                    "active_alias": active_alias,
+                    "accounts": [acc.to_dict() for acc in accounts],
+                }
+                self._write_raw(payload)
+            return disabled
+
     def list_auto_daily_queue(
         self,
         game_id: str,

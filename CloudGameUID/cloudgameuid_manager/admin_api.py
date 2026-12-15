@@ -1,10 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any
 
 from gsuid_core.logger import logger
+
+try:
+    from gsuid_core.subscribe import Subscribe as _GS_SUBSCRIBE_MODEL
+except Exception:  # pragma: no cover
+    _GS_SUBSCRIBE_MODEL = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -30,6 +37,110 @@ from ..cloudgameuid_config.cg_config import (
 from ..utils.resource.RESOURCE_PATH import OKWW_BINDINGS_PATH
 
 ScheduleChangedCallback = Callable[[str], None]
+ListSubscriptionsCallback = Callable[[], Awaitable[list[dict[str, Any]]]]
+DeleteSubscriptionsCallback = Callable[..., Awaitable[int]]
+
+AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
+_AUTO_DAILY_SUB_RE = re.compile(r"^\[云游戏CGM自动每日\]\[([^\]]+)\](.*)$")
+
+
+async def _default_list_auto_daily_subscriptions() -> list[dict[str, Any]]:
+    sub_model = _GS_SUBSCRIBE_MODEL
+    if sub_model is None:
+        try:
+            from gsuid_core.subscribe import Subscribe as sub_model
+        except Exception:
+            return []
+
+    get_all = getattr(sub_model, "get_all_data", None)
+    if not callable(get_all):
+        return []
+    try:
+        rows = await get_all()
+    except Exception as exc:
+        logger.warning(f"[CloudGameManager] 读取自动每日订阅列表失败: {exc}")
+        return []
+
+    result: list[dict[str, Any]] = []
+    for row in rows or []:
+        task_name = str(getattr(row, "task_name", "") or "")
+        if not task_name.startswith(AUTO_DAILY_SUB_PREFIX):
+            continue
+        match = _AUTO_DAILY_SUB_RE.match(task_name)
+        if not match:
+            continue
+        gid = match.group(1).strip().lower()
+        tag_from_name = match.group(2).strip()
+        account_tag = str(getattr(row, "uid", "") or tag_from_name).strip()
+        user_id = str(getattr(row, "user_id", "") or "").strip()
+        result.append(
+            {
+                "game_id": gid,
+                "user_id": user_id,
+                "account_tag": account_tag,
+                "task_name": task_name,
+                "user_type": str(getattr(row, "user_type", "") or ""),
+                "group_id": str(getattr(row, "group_id", "") or ""),
+                "bot_id": str(getattr(row, "bot_id", "") or ""),
+                "extra_message": str(getattr(row, "extra_message", "") or ""),
+            }
+        )
+    return result
+
+
+async def _default_delete_auto_daily_subscriptions(
+    game_id: str,
+    user_id: str,
+    *,
+    account_tags: list[str] | None = None,
+) -> int:
+    sub_model = _GS_SUBSCRIBE_MODEL
+    if sub_model is None:
+        try:
+            from gsuid_core.subscribe import Subscribe as sub_model
+        except Exception:
+            return 0
+
+    delete_row = getattr(sub_model, "delete_row", None)
+    if not callable(delete_row):
+        return 0
+
+    gid = str(game_id or "").strip().lower()
+    uid = str(user_id or "").strip()
+    if not gid or not uid:
+        return 0
+
+    deleted = 0
+    seen_tasks: set[str] = set()
+    rows = await _default_list_auto_daily_subscriptions()
+    for row in rows:
+        if row["game_id"] != gid or row["user_id"] != uid:
+            continue
+        task_name = row["task_name"]
+        if task_name in seen_tasks:
+            continue
+        seen_tasks.add(task_name)
+        with suppress(Exception):
+            kwargs: dict[str, Any] = {"user_id": uid, "task_name": task_name}
+            if row["account_tag"]:
+                kwargs["uid"] = row["account_tag"]
+            res = await delete_row(**kwargs)
+            deleted += int(res) if isinstance(res, int) and res > 0 else 1
+
+    if deleted == 0 and account_tags:
+        for tag in account_tags:
+            clean_tag = str(tag or "").strip()
+            if not clean_tag:
+                continue
+            task_name = f"{AUTO_DAILY_SUB_PREFIX}[{gid}]{clean_tag}"
+            if task_name in seen_tasks:
+                continue
+            seen_tasks.add(task_name)
+            with suppress(Exception):
+                res = await delete_row(user_id=uid, task_name=task_name, uid=clean_tag)
+                if isinstance(res, int):
+                    deleted += max(0, res)
+    return deleted
 
 
 class CGMAdminController:
@@ -42,11 +153,19 @@ class CGMAdminController:
         bindings: CGMBindingStore,
         client_factory: Callable[[], CloudGameManagerClient],
         on_schedule_changed: ScheduleChangedCallback | None = None,
+        login_store: Any = None,
+        config_store: Any = None,
+        list_subscriptions: ListSubscriptionsCallback | None = None,
+        delete_subscriptions: DeleteSubscriptionsCallback | None = None,
     ) -> None:
         self.schedules = schedules
         self.bindings = bindings
         self.client_factory = client_factory
         self.on_schedule_changed = on_schedule_changed
+        self.login_store = login_store
+        self.config_store = config_store
+        self._list_subscriptions = list_subscriptions or _default_list_auto_daily_subscriptions
+        self._delete_subscriptions = delete_subscriptions or _default_delete_auto_daily_subscriptions
 
     def get_connection_info(self) -> dict[str, Any]:
         return {
@@ -198,6 +317,255 @@ class CGMAdminController:
         result = self.bindings.migrate_from_legacy_okww(target)
         msg = f"迁移完成：新导入 {result['imported']} 个账号，跳过已存在 {result['skipped']} 个账号。"
         return True, msg, result
+
+    def _game_label(self, game_id: str) -> str:
+        return self.schedules.get(game_id).display_name
+
+    async def list_accounts(
+        self,
+        *,
+        game_id: str = "",
+        only_auto_daily: bool = False,
+    ) -> dict[str, Any]:
+        gid_filter = str(game_id or "").strip().lower()
+        all_accounts = self.bindings.list_all_accounts(
+            game_id=gid_filter or None,
+            only_auto_daily=False,
+        )
+        raw_subs = await self._list_subscriptions()
+        subs = [
+            s
+            for s in raw_subs
+            if not gid_filter or str(s.get("game_id") or "").strip().lower() == gid_filter
+        ]
+
+        active_sub_pairs = {
+            (str(s.get("game_id") or "").strip().lower(), str(s.get("user_id") or "").strip())
+            for s in subs
+        }
+        active_sub_tags = {
+            (
+                str(s.get("game_id") or "").strip().lower(),
+                str(s.get("user_id") or "").strip(),
+                str(s.get("account_tag") or "").strip(),
+            )
+            for s in subs
+            if str(s.get("account_tag") or "").strip()
+        }
+        auto_daily_pairs = {
+            (row["game_id"], row["user_id"])
+            for row in all_accounts
+            if row["auto_daily"]
+        }
+
+        enriched: list[dict[str, Any]] = []
+        for row in all_accounts:
+            gid = row["game_id"]
+            uid = row["user_id"]
+            tag = row["account_tag"]
+            has_sub = (gid, uid, tag) in active_sub_tags or (gid, uid) in active_sub_pairs
+            item = {
+                **row,
+                "game_label": self._game_label(gid),
+                "subscribe_active": has_sub,
+            }
+            if not only_auto_daily or item["auto_daily"]:
+                enriched.append(item)
+
+        orphans: list[dict[str, Any]] = []
+        seen_orphans: set[tuple[str, str, str]] = set()
+        for sub in subs:
+            gid = str(sub.get("game_id") or "").strip().lower()
+            uid = str(sub.get("user_id") or "").strip()
+            tag = str(sub.get("account_tag") or "").strip()
+            if not gid or not uid:
+                continue
+            if (gid, uid) in auto_daily_pairs:
+                continue
+            key = (gid, uid, tag)
+            if key in seen_orphans:
+                continue
+            seen_orphans.add(key)
+            orphans.append(
+                {
+                    "game_id": gid,
+                    "game_label": self._game_label(gid),
+                    "user_id": uid,
+                    "account_tag": tag,
+                    "task_name": str(sub.get("task_name") or ""),
+                    "user_type": str(sub.get("user_type") or ""),
+                    "group_id": str(sub.get("group_id") or ""),
+                }
+            )
+        orphans.sort(key=lambda item: (item["game_id"], item["user_id"], item["account_tag"]))
+
+        total_accounts = len(all_accounts)
+        auto_daily_accounts = sum(1 for row in all_accounts if row["auto_daily"])
+        total_subscriptions = len(subs)
+
+        return {
+            "accounts": enriched,
+            "orphan_subscriptions": orphans,
+            "total_accounts": total_accounts,
+            "auto_daily_accounts": auto_daily_accounts,
+            "total_subscriptions": total_subscriptions,
+            "summary": {
+                "total_accounts": total_accounts,
+                "auto_daily_accounts": auto_daily_accounts,
+                "total_subscriptions": total_subscriptions,
+                "orphan_subscriptions": len(orphans),
+            },
+        }
+
+    async def set_account_auto_daily(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        gid = str(payload.get("game_id") or "").strip().lower()
+        uid = str(payload.get("user_id") or "").strip()
+        alias = str(payload.get("alias") or "").strip()
+        raw_enabled = payload.get("enabled")
+        if not gid or not uid or not alias:
+            return False, "缺少必要参数（game_id / user_id / alias）", {}
+        if not isinstance(raw_enabled, bool):
+            return False, "参数 enabled 必须为布尔值（true/false）", {}
+
+        acc, status_code = self.bindings.set_auto_daily(gid, uid, alias, enabled=raw_enabled)
+        if acc is None or status_code == "not_found":
+            return False, f"未找到 {gid} 用户 {uid} 的绑定账号「{alias}」", {}
+        if status_code == "session_invalid":
+            return False, f"账号「{acc.alias}」登录态已失效，请先让用户重新登录后再开启自动每日", {}
+
+        if not raw_enabled:
+            remaining_auto = self.bindings.has_any_auto_daily(gid, uid)
+            deleted_subs = 0
+            subscribe_deleted = False
+            if not remaining_auto:
+                deleted_subs = await self._delete_subscriptions(
+                    gid,
+                    uid,
+                    account_tags=[acc.account_tag],
+                )
+                subscribe_deleted = True
+            msg = (
+                f"已关闭 {gid} 账号「{acc.alias}」的自动每日，并同步清理自动每日推送订阅"
+                if subscribe_deleted
+                else f"已关闭 {gid} 账号「{acc.alias}」的自动每日（同用户仍有其他开启自动每日的账号，已保留推送订阅）"
+            )
+            return (
+                True,
+                msg,
+                {
+                    "game_id": gid,
+                    "user_id": uid,
+                    "alias": acc.alias,
+                    "account_tag": acc.account_tag,
+                    "auto_daily": acc.auto_daily,
+                    "remaining_auto_daily": remaining_auto,
+                    "subscribe_deleted": subscribe_deleted,
+                    "deleted_subscriptions": deleted_subs,
+                },
+            )
+
+        subs = await self._list_subscriptions()
+        has_sub = any(
+            str(s.get("game_id") or "").strip().lower() == gid
+            and str(s.get("user_id") or "").strip() == uid
+            for s in subs
+        )
+        msg = (
+            f"已开启 {gid} 账号「{acc.alias}」的自动每日（已有推送订阅目标）"
+            if has_sub
+            else f"已开启 {gid} 账号「{acc.alias}」的自动每日（尚未绑定聊天推送目标，如需结果推送请让用户在聊天中重新发送开启自动每日指令）"
+        )
+        return (
+            True,
+            msg,
+            {
+                "game_id": gid,
+                "user_id": uid,
+                "alias": acc.alias,
+                "account_tag": acc.account_tag,
+                "auto_daily": acc.auto_daily,
+                "subscribe_active": has_sub,
+                "needs_chat_resubscribe": not has_sub,
+            },
+        )
+
+    async def remove_account(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        gid = str(payload.get("game_id") or "").strip().lower()
+        uid = str(payload.get("user_id") or "").strip()
+        alias = str(payload.get("alias") or "").strip()
+        if not gid or not uid or not alias:
+            return False, "缺少必要参数（game_id / user_id / alias）", {}
+
+        removed = self.bindings.unbind_account(gid, uid, alias)
+        if removed is None:
+            return False, f"未找到 {gid} 用户 {uid} 的绑定账号「{alias}」", {}
+
+        remaining_auto = self.bindings.has_any_auto_daily(gid, uid)
+        deleted_subs = 0
+        subscribe_deleted = False
+        if not remaining_auto:
+            deleted_subs = await self._delete_subscriptions(
+                gid,
+                uid,
+                account_tags=[removed.account_tag],
+            )
+            subscribe_deleted = True
+
+        revoked_login = 0
+        if self.login_store is not None:
+            if hasattr(self.login_store, "revoke_for_account"):
+                revoked_login = int(
+                    self.login_store.revoke_for_account(
+                        uid,
+                        game_id=gid,
+                        account_tag=removed.account_tag,
+                    )
+                )
+            elif hasattr(self.login_store, "revoke_for_user"):
+                revoked_login = int(self.login_store.revoke_for_user(uid))
+
+        revoked_config = 0
+        if self.config_store is not None and hasattr(self.config_store, "revoke_for_user"):
+            revoked_config = int(self.config_store.revoke_for_user(uid))
+
+        rem_accounts, new_active_alias = self.bindings.list_accounts(gid, uid)
+        return (
+            True,
+            f"已移除 {gid} 用户 {uid} 的账号「{removed.alias}」",
+            {
+                "game_id": gid,
+                "user_id": uid,
+                "removed_alias": removed.alias,
+                "removed_account_tag": removed.account_tag,
+                "remaining_accounts": len(rem_accounts),
+                "new_active_alias": new_active_alias,
+                "subscribe_deleted": subscribe_deleted,
+                "deleted_subscriptions": deleted_subs,
+                "revoked_login_sessions": revoked_login,
+                "revoked_config_sessions": revoked_config,
+            },
+        )
+
+    async def remove_subscription(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        gid = str(payload.get("game_id") or "").strip().lower()
+        uid = str(payload.get("user_id") or "").strip()
+        if not gid or not uid:
+            return False, "缺少必要参数（game_id / user_id）", {}
+
+        existing_accounts, _ = self.bindings.list_accounts(gid, uid)
+        all_tags = [acc.account_tag for acc in existing_accounts]
+        disabled_accounts = self.bindings.disable_all_auto_daily(gid, uid)
+        deleted_subs = await self._delete_subscriptions(gid, uid, account_tags=all_tags)
+        return (
+            True,
+            f"已移除 {gid} 用户 {uid} 的自动每日订阅（关闭 {len(disabled_accounts)} 个账号自动每日，清理 {deleted_subs} 条订阅记录）",
+            {
+                "game_id": gid,
+                "user_id": uid,
+                "disabled_accounts": [acc.alias for acc in disabled_accounts],
+                "deleted_subscriptions": deleted_subs,
+            },
+        )
 
 
 _ADMIN_ROUTES_REGISTERED = False
@@ -362,6 +730,45 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
     @api.post("/admin/migrate-legacy-okww")
     async def _admin_migrate_legacy(_admin: Any = admin_dep) -> dict[str, Any]:
         ok, msg, data = controller.migrate_legacy_okww()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/accounts")
+    async def _admin_list_accounts(
+        game_id: str = "",
+        only_auto_daily: bool = False,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        data = await controller.list_accounts(
+            game_id=game_id,
+            only_auto_daily=only_auto_daily,
+        )
+        return api_ok(data)
+
+    @api.post("/admin/accounts/auto-daily")
+    async def _admin_set_account_auto_daily(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.set_account_auto_daily(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/accounts/remove")
+    async def _admin_remove_account(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.remove_account(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/subscriptions/remove")
+    async def _admin_remove_subscription(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.remove_subscription(body)
         return api_ok(data, msg) if ok else api_fail(msg)
 
     _ADMIN_ROUTES_REGISTERED = True

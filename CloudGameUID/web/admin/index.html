@@ -164,6 +164,83 @@
         </table>
       </div>
     </section>
+
+    <!-- 4. Bound Accounts & Auto-Daily Management -->
+    <section class="card" id="accountsSection">
+      <div class="card-head">
+        <div>
+          <h2 data-i18n="accounts.title">账号与自动每日管理</h2>
+          <span class="muted" style="font-size:12px;" data-i18n="accounts.desc">查看所有已绑定云游戏账号与自动每日状态，支持一键关闭自动每日、移除账号或清理孤立订阅</span>
+        </div>
+        <div class="head-actions">
+          <div class="summary-pills">
+            <span id="accTotalPill" class="pill muted-pill">-</span>
+            <span id="accAutoDailyPill" class="pill ok">-</span>
+            <span id="accSubPill" class="pill muted-pill">-</span>
+          </div>
+          <button id="refreshAccountsBtn" class="btn secondary" type="button" data-i18n="accounts.refresh">刷新列表</button>
+        </div>
+      </div>
+
+      <div class="filter-toolbar">
+        <div class="field filter-field">
+          <label for="accGameFilter" data-i18n="accounts.filterGame">按游戏筛选</label>
+          <select id="accGameFilter">
+            <option value="" data-i18n="accounts.allGames">全部游戏</option>
+          </select>
+        </div>
+        <div class="field filter-field">
+          <label data-i18n="accounts.filterMode">状态筛选</label>
+          <div class="seg-group" role="group">
+            <button id="accFilterAllBtn" class="btn seg-btn is-active" type="button" data-i18n="accounts.filterAll">全部账号</button>
+            <button id="accFilterAutoBtn" class="btn seg-btn" type="button" data-i18n="accounts.filterOnlyAuto">仅看自动每日</button>
+          </div>
+        </div>
+        <div class="field filter-search">
+          <label for="accSearchInput" data-i18n="accounts.searchLabel">搜索账号</label>
+          <input id="accSearchInput" type="text" data-i18n-placeholder="accounts.searchPlaceholder" placeholder="按 QQ / 别名 / account_tag 搜索" />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="accounts.colGame">游戏</th>
+              <th data-i18n="accounts.colUser">用户 QQ</th>
+              <th data-i18n="accounts.colAlias">别名</th>
+              <th data-i18n="accounts.colAutoDaily">自动每日</th>
+              <th data-i18n="accounts.colTasks">已配置任务</th>
+              <th data-i18n="accounts.colActions">操作</th>
+            </tr>
+          </thead>
+          <tbody id="accountsTableBody"></tbody>
+        </table>
+      </div>
+
+      <div id="orphanSubsBox" class="orphan-box hidden">
+        <div class="meta-title-row">
+          <div>
+            <strong data-i18n="accounts.orphanTitle">孤立自动每日订阅</strong>
+            <p class="muted" data-i18n="accounts.orphanDesc">以下订阅记录在数据库中仍存在，但对应的游戏用户当前没有开启自动每日的绑定账号，建议清理。</p>
+          </div>
+          <span id="orphanCountPill" class="pill warn">0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="accounts.colGame">游戏</th>
+                <th data-i18n="accounts.colUser">用户 QQ</th>
+                <th data-i18n="accounts.colSubTarget">订阅标识</th>
+                <th data-i18n="accounts.colActions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="orphanSubsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </div>
 
   <script src="./app.js"></script>

@@ -5,11 +5,16 @@
   const $ = (id) => document.getElementById(id);
 
   let overview = null;
+  let accountsData = null;
   let activeJobTimer = null;
   let toastTimer = null;
   let activeSchedGameId = '';
   let schedDirty = false;
   let schedSaving = false;
+  let accFilterGameId = '';
+  let accOnlyAutoDaily = false;
+  let accSearchText = '';
+  let accActionBusy = false;
 
   function t(key, vars) {
     if (window.GsHubPlugin && typeof window.GsHubPlugin.t === 'function') {
@@ -25,6 +30,13 @@
       const translated = t(k);
       if (translated && translated !== k) {
         el.textContent = translated;
+      }
+    });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+      const k = el.getAttribute('data-i18n-placeholder');
+      const translated = t(k);
+      if (translated && translated !== k) {
+        el.placeholder = translated;
       }
     });
   }
@@ -96,7 +108,7 @@
   function renderStoreDropdown() {
     const sel = $('storeGameSelect');
     const prev = sel.value;
-    sel.innerHTML = '';
+    sel.replaceChildren();
     const catalog = (overview && overview.catalog) || [];
 
     if (!catalog.length) {
@@ -164,7 +176,7 @@
     $('storeBranchInput').placeholder = spec.default_branch || 'main';
 
     const tagsEl = $('storeGameTags');
-    tagsEl.innerHTML = '';
+    tagsEl.replaceChildren();
     (spec.tags || []).forEach((tag) => {
       const span = document.createElement('span');
       span.className = 'tag';
@@ -206,7 +218,7 @@
   function renderScheduleDropdown() {
     const sel = $('schedGameSelect');
     const prev = activeSchedGameId || sel.value;
-    sel.innerHTML = '';
+    sel.replaceChildren();
     const schedules = (overview && overview.schedules) || [];
     schedules.forEach((s) => {
       const cat = getCatalogItem(s.game_id);
@@ -246,7 +258,7 @@
 
   function renderOverviewTable() {
     const tbody = $('overviewTableBody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     const schedules = (overview && overview.schedules) || [];
     const stats = (overview && overview.binding_stats) || {};
     schedules.forEach((s) => {
@@ -283,16 +295,370 @@
     });
   }
 
-  async function refreshOverview() {
+  function renderAccountGameFilterOptions() {
+    const sel = $('accGameFilter');
+    if (!sel) return;
+    const prev = accFilterGameId || sel.value || '';
+    sel.replaceChildren();
+
+    const optAll = document.createElement('option');
+    optAll.value = '';
+    optAll.textContent = t('accounts.allGames');
+    sel.appendChild(optAll);
+
+    const seen = new Set();
+    const schedules = (overview && overview.schedules) || [];
+    schedules.forEach((s) => {
+      if (!s || !s.game_id || seen.has(s.game_id)) return;
+      seen.add(s.game_id);
+      const opt = document.createElement('option');
+      opt.value = s.game_id;
+      opt.textContent = `${s.display_name || s.game_id} (${s.game_id})`;
+      sel.appendChild(opt);
+    });
+
+    const accList = (accountsData && accountsData.accounts) || [];
+    accList.forEach((a) => {
+      if (!a || !a.game_id || seen.has(a.game_id)) return;
+      seen.add(a.game_id);
+      const opt = document.createElement('option');
+      opt.value = a.game_id;
+      opt.textContent = `${a.game_label || a.game_id} (${a.game_id})`;
+      sel.appendChild(opt);
+    });
+
+    if (prev && seen.has(prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = '';
+      accFilterGameId = '';
+    }
+  }
+
+  function updateAccountFilterButtons() {
+    const allBtn = $('accFilterAllBtn');
+    const autoBtn = $('accFilterAutoBtn');
+    if (allBtn) allBtn.classList.toggle('is-active', !accOnlyAutoDaily);
+    if (autoBtn) autoBtn.classList.toggle('is-active', accOnlyAutoDaily);
+  }
+
+  function renderAccountsSection() {
+    const data = accountsData || {
+      accounts: [],
+      orphan_subscriptions: [],
+      total_accounts: 0,
+      auto_daily_accounts: 0,
+      total_subscriptions: 0,
+    };
+
+    const totalPill = $('accTotalPill');
+    const autoPill = $('accAutoDailyPill');
+    const subPill = $('accSubPill');
+    if (totalPill) totalPill.textContent = t('accounts.summaryTotal', { count: data.total_accounts || 0 });
+    if (autoPill) autoPill.textContent = t('accounts.summaryAutoDaily', { count: data.auto_daily_accounts || 0 });
+    if (subPill) subPill.textContent = t('accounts.summarySubs', { count: data.total_subscriptions || 0 });
+
+    const tbody = $('accountsTableBody');
+    if (tbody) {
+      tbody.replaceChildren();
+      const q = accSearchText.trim().toLowerCase();
+      const rows = (data.accounts || []).filter((item) => {
+        if (!q) return true;
+        const hay = [
+          item.user_id || '',
+          item.alias || '',
+          item.account_tag || '',
+          item.game_id || '',
+          item.game_label || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (!rows.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'empty-cell';
+        td.textContent = t('accounts.empty');
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        rows.forEach((item) => {
+          const tr = document.createElement('tr');
+
+          // Game
+          const tdGame = document.createElement('td');
+          const gameStack = document.createElement('div');
+          gameStack.className = 'cell-stack';
+          const gameLabel = document.createElement('strong');
+          gameLabel.textContent = item.game_label || item.game_id;
+          const gameIdSub = document.createElement('span');
+          gameIdSub.className = 'mono-sub';
+          gameIdSub.textContent = item.game_id;
+          gameStack.append(gameLabel, gameIdSub);
+          tdGame.appendChild(gameStack);
+
+          // User QQ
+          const tdUser = document.createElement('td');
+          tdUser.textContent = item.user_id || '-';
+
+          // Alias (+ Default / Session Invalid badges + account_tag)
+          const tdAlias = document.createElement('td');
+          const aliasStack = document.createElement('div');
+          aliasStack.className = 'cell-stack';
+          const aliasLine = document.createElement('div');
+          aliasLine.className = 'cell-inline';
+          const aliasText = document.createElement('strong');
+          aliasText.textContent = item.alias || '-';
+          aliasLine.appendChild(aliasText);
+          if (item.is_active) {
+            const defPill = document.createElement('span');
+            defPill.className = 'pill ok';
+            defPill.textContent = t('accounts.defaultBadge');
+            aliasLine.appendChild(defPill);
+          }
+          if (item.session_valid === false) {
+            const invPill = document.createElement('span');
+            invPill.className = 'pill warn';
+            invPill.textContent = t('accounts.sessionInvalid');
+            aliasLine.appendChild(invPill);
+          }
+          const tagSub = document.createElement('span');
+          tagSub.className = 'mono-sub';
+          tagSub.textContent = item.account_tag || '';
+          aliasStack.append(aliasLine, tagSub);
+          tdAlias.appendChild(aliasStack);
+
+          // Auto-Daily status pill
+          const tdDaily = document.createElement('td');
+          const dailyStack = document.createElement('div');
+          dailyStack.className = 'cell-stack';
+          const dailyPill = document.createElement('span');
+          dailyPill.className = 'pill ' + (item.auto_daily ? 'ok' : 'muted-pill');
+          dailyPill.textContent = item.auto_daily ? t('accounts.autoDailyOn') : t('accounts.autoDailyOff');
+          dailyStack.appendChild(dailyPill);
+          if (item.auto_daily) {
+            const subHint = document.createElement('span');
+            subHint.className = 'muted';
+            subHint.style.fontSize = '11px';
+            subHint.textContent = item.subscribe_active ? t('accounts.subActive') : t('accounts.subMissing');
+            dailyStack.appendChild(subHint);
+          }
+          tdDaily.appendChild(dailyStack);
+
+          // Configured tasks
+          const tdTasks = document.createElement('td');
+          if (Array.isArray(item.tasks) && item.tasks.length) {
+            const wrap = document.createElement('div');
+            wrap.className = 'tags';
+            item.tasks.forEach((taskName) => {
+              const tagEl = document.createElement('span');
+              tagEl.className = 'tag';
+              tagEl.textContent = taskName;
+              wrap.appendChild(tagEl);
+            });
+            tdTasks.appendChild(wrap);
+          } else {
+            const mutedTask = document.createElement('span');
+            mutedTask.className = 'muted';
+            mutedTask.textContent = t('accounts.tasksDefault');
+            tdTasks.appendChild(mutedTask);
+          }
+
+          // Actions
+          const tdActions = document.createElement('td');
+          const actWrap = document.createElement('div');
+          actWrap.className = 'cell-actions';
+
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'btn btn-sm ' + (item.auto_daily ? 'secondary' : 'primary');
+          toggleBtn.textContent = item.auto_daily ? t('accounts.btnDisableAuto') : t('accounts.btnEnableAuto');
+          toggleBtn.disabled = accActionBusy || (!item.auto_daily && item.session_valid === false);
+          toggleBtn.onclick = () => onToggleAccountAutoDaily(item, !item.auto_daily);
+
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.className = 'btn btn-sm danger';
+          removeBtn.textContent = t('accounts.btnRemoveAccount');
+          removeBtn.disabled = accActionBusy;
+          removeBtn.onclick = () => onRemoveAccount(item);
+
+          actWrap.append(toggleBtn, removeBtn);
+          tdActions.appendChild(actWrap);
+
+          tr.append(tdGame, tdUser, tdAlias, tdDaily, tdTasks, tdActions);
+          tbody.appendChild(tr);
+        });
+      }
+    }
+
+    // Orphan subscriptions sub-table
+    const orphanBox = $('orphanSubsBox');
+    const orphanBody = $('orphanSubsTableBody');
+    const orphanCountPill = $('orphanCountPill');
+    const orphans = Array.isArray(data.orphan_subscriptions) ? data.orphan_subscriptions : [];
+
+    if (orphanBox && orphanBody) {
+      orphanBox.classList.toggle('hidden', orphans.length === 0);
+      if (orphanCountPill) orphanCountPill.textContent = String(orphans.length);
+      orphanBody.replaceChildren();
+      orphans.forEach((sub) => {
+        const tr = document.createElement('tr');
+
+        const tdGame = document.createElement('td');
+        tdGame.textContent = `${sub.game_label || sub.game_id} (${sub.game_id})`;
+
+        const tdUser = document.createElement('td');
+        tdUser.textContent = sub.user_id || '-';
+
+        const tdTarget = document.createElement('td');
+        const targetSpan = document.createElement('span');
+        targetSpan.className = 'mono-sub';
+        targetSpan.textContent = sub.account_tag || sub.task_name || '-';
+        tdTarget.appendChild(targetSpan);
+
+        const tdAct = document.createElement('td');
+        const rmSubBtn = document.createElement('button');
+        rmSubBtn.type = 'button';
+        rmSubBtn.className = 'btn btn-sm danger';
+        rmSubBtn.textContent = t('accounts.btnRemoveSub');
+        rmSubBtn.disabled = accActionBusy;
+        rmSubBtn.onclick = () => onRemoveSubscription(sub);
+        tdAct.appendChild(rmSubBtn);
+
+        tr.append(tdGame, tdUser, tdTarget, tdAct);
+        orphanBody.appendChild(tr);
+      });
+    }
+  }
+
+  async function refreshAccounts() {
+    try {
+      const qs = new URLSearchParams();
+      if (accFilterGameId) qs.set('game_id', accFilterGameId);
+      if (accOnlyAutoDaily) qs.set('only_auto_daily', 'true');
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      accountsData = await api(`/accounts${suffix}`);
+      renderAccountGameFilterOptions();
+      updateAccountFilterButtons();
+      renderAccountsSection();
+    } catch (err) {
+      showToast(err.message || 'Load accounts failed', true);
+    }
+  }
+
+  async function onToggleAccountAutoDaily(item, nextEnabled) {
+    if (accActionBusy) return;
+    if (!nextEnabled) {
+      const msg = t('accounts.confirmDisableAuto', {
+        game: item.game_label || item.game_id,
+        user: item.user_id,
+        alias: item.alias,
+      });
+      if (!confirm(msg)) return;
+    }
+    accActionBusy = true;
+    renderAccountsSection();
+    try {
+      await api('/accounts/auto-daily', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_id: item.game_id,
+          user_id: item.user_id,
+          alias: item.alias,
+          enabled: Boolean(nextEnabled),
+        }),
+      });
+      showToast(
+        `${item.game_label || item.game_id} · ${item.alias}: ${nextEnabled ? t('accounts.autoDailyOn') : t('accounts.autoDailyOff')}`,
+        false
+      );
+      await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
+    } catch (err) {
+      showToast(err.message || 'Update auto-daily failed', true);
+    } finally {
+      accActionBusy = false;
+      renderAccountsSection();
+    }
+  }
+
+  async function onRemoveAccount(item) {
+    if (accActionBusy) return;
+    const msg = t('accounts.confirmRemoveAccount', {
+      game: item.game_label || item.game_id,
+      user: item.user_id,
+      alias: item.alias,
+    });
+    if (!confirm(msg)) return;
+    accActionBusy = true;
+    renderAccountsSection();
+    try {
+      await api('/accounts/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_id: item.game_id,
+          user_id: item.user_id,
+          alias: item.alias,
+        }),
+      });
+      showToast(`${item.game_label || item.game_id} · ${item.alias}: ${t('accounts.btnRemoveAccount')}`, false);
+      await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
+    } catch (err) {
+      showToast(err.message || 'Remove account failed', true);
+    } finally {
+      accActionBusy = false;
+      renderAccountsSection();
+    }
+  }
+
+  async function onRemoveSubscription(sub) {
+    if (accActionBusy) return;
+    const msg = t('accounts.confirmRemoveSub', {
+      game: sub.game_label || sub.game_id,
+      user: sub.user_id,
+    });
+    if (!confirm(msg)) return;
+    accActionBusy = true;
+    renderAccountsSection();
+    try {
+      await api('/subscriptions/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          game_id: sub.game_id,
+          user_id: sub.user_id,
+        }),
+      });
+      showToast(`${sub.game_label || sub.game_id} · ${sub.user_id}: ${t('accounts.btnRemoveSub')}`, false);
+      await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
+    } catch (err) {
+      showToast(err.message || 'Remove subscription failed', true);
+    } finally {
+      accActionBusy = false;
+      renderAccountsSection();
+    }
+  }
+
+  async function refreshOverviewOnly() {
     try {
       overview = await api('/overview');
       renderConnection();
       renderStoreDropdown();
       renderScheduleDropdown();
       renderOverviewTable();
+      renderAccountGameFilterOptions();
     } catch (err) {
       showToast(err.message || 'Load failed', true);
     }
+  }
+
+  async function refreshOverview() {
+    await Promise.all([refreshOverviewOnly(), refreshAccounts()]);
   }
 
   async function pollJobOnce(jobId) {
@@ -496,6 +862,38 @@
 
     $('saveSchedBtn').onclick = saveSchedule;
     if ($('saveSchedBtnTop')) $('saveSchedBtnTop').onclick = saveSchedule;
+
+    if ($('refreshAccountsBtn')) {
+      $('refreshAccountsBtn').onclick = refreshAccounts;
+    }
+    if ($('accGameFilter')) {
+      $('accGameFilter').onchange = () => {
+        accFilterGameId = $('accGameFilter').value || '';
+        refreshAccounts();
+      };
+    }
+    if ($('accFilterAllBtn')) {
+      $('accFilterAllBtn').onclick = () => {
+        if (!accOnlyAutoDaily) return;
+        accOnlyAutoDaily = false;
+        updateAccountFilterButtons();
+        refreshAccounts();
+      };
+    }
+    if ($('accFilterAutoBtn')) {
+      $('accFilterAutoBtn').onclick = () => {
+        if (accOnlyAutoDaily) return;
+        accOnlyAutoDaily = true;
+        updateAccountFilterButtons();
+        refreshAccounts();
+      };
+    }
+    if ($('accSearchInput')) {
+      $('accSearchInput').addEventListener('input', () => {
+        accSearchText = $('accSearchInput').value || '';
+        renderAccountsSection();
+      });
+    }
   }
 
   window.GsHubPlugin.ready.then(() => {
