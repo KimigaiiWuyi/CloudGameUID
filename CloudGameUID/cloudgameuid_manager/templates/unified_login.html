@@ -6,6 +6,7 @@
   <title>__GAME_LABEL__ · 安全网页登录</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0e131c;
       --card: #161e2e;
       --card-2: #1c273b;
@@ -59,10 +60,11 @@
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
     .tab {
       flex: 1 1 auto; text-align: center; padding: 9px 12px; border-radius: 10px;
-      background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
-      cursor: pointer; font-size: 13px; font-weight: 600;
+      background-color: var(--card-2); border: 1px solid #3b4f73; color: #cbd5e1;
+      cursor: pointer; font-size: 13px; font-weight: 600; box-shadow: none;
     }
-    .tab.active { background: rgba(59,130,246,.18); border-color: var(--primary); color: #fff; }
+    .tab:hover:not(:disabled) { background-color: #24334d; color: #ffffff; border-color: var(--primary-border); }
+    .tab.active { background-color: var(--primary); border-color: var(--primary-border); color: #ffffff; }
     label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 6px; }
     input[type="text"], input[type="tel"], input[type="password"] {
       width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border);
@@ -74,15 +76,19 @@
     .row > button.fit { flex: 0 0 auto; }
     button {
       padding: 10px 16px; border-radius: 10px; border: 1px solid var(--primary-border);
-      background: var(--primary); color: #ffffff; font-size: 14px; font-weight: 600;
+      background-color: var(--primary); color: #ffffff; font-size: 14px; font-weight: 600;
       cursor: pointer; opacity: 1;
       box-shadow: 0 2px 10px rgba(37,99,235,.4);
-      transition: background .15s, border-color .15s, box-shadow .15s;
+      transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s;
     }
-    button:hover:not(:disabled) { background: var(--primary-hover); box-shadow: 0 4px 12px rgba(29,78,216,.5); }
-    button.secondary { background: var(--card-2); border-color: var(--border); color: var(--text); box-shadow: none; }
-    button.secondary:hover:not(:disabled) { border-color: var(--primary-border); }
-    button:disabled { background: #334155; border-color: #475569; color: #94a3b8; box-shadow: none; opacity: 0.7; cursor: not-allowed; }
+    button:hover:not(:disabled) { background-color: var(--primary-hover); color: #ffffff; box-shadow: 0 4px 12px rgba(29,78,216,.5); }
+    button.secondary { background-color: var(--card-2); border-color: #3b4f73; color: #e8effa; box-shadow: none; }
+    button.secondary:hover:not(:disabled) { background-color: #24334d; border-color: var(--primary-border); color: #ffffff; }
+    button:disabled,
+    button.secondary:disabled {
+      background-color: #1e293b; border-color: #334155; color: #94a3b8;
+      box-shadow: none; opacity: 1; cursor: not-allowed;
+    }
     .qr-box {
       display: flex; flex-direction: column; align-items: center; gap: 10px;
       padding: 14px; border-radius: 12px; background: #0d131d; border: 1px dashed var(--border);

@@ -590,10 +590,32 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_c_same.status_code, 200)
 
-            # CSS & template sanity: high-contrast primary buttons & zero leftover QQ verification UI
+            # CSS & template sanity: high-contrast primary buttons, zero Hub CSS-var collisions, zero leftover QQ UI
             admin_css = (static_dir / "app.css").read_text(encoding="utf-8")
             self.assertIn("#2563eb", admin_css)
             self.assertNotIn("hsl(var(--primary", admin_css)
+            self.assertNotIn("prefers-color-scheme", admin_css)
+            # Never define Hub-injected variable names (--accent, --primary, --secondary, etc.) in app.css
+            # because gshub-plugin.js overwrites them inline with raw HSL triplets (breaking background colors!)
+            hub_var_names = (
+                "--accent",
+                "--accent-foreground",
+                "--primary",
+                "--primary-foreground",
+                "--secondary",
+                "--secondary-foreground",
+                "--muted",
+                "--muted-foreground",
+                "--background",
+                "--foreground",
+                "--card",
+                "--border",
+            )
+            for hub_var in hub_var_names:
+                self.assertIsNone(
+                    re.search(rf"(?<![\w-]){re.escape(hub_var)}\s*:", admin_css),
+                    f"app.css must not define Hub-colliding CSS variable {hub_var}",
+                )
             for tpl_name in ("unified_login.html", "user_task_config.html"):
                 tpl = (ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / tpl_name).read_text(encoding="utf-8")
                 self.assertIn("/verify-pin", tpl)
